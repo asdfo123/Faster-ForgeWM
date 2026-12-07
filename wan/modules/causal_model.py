@@ -20,6 +20,11 @@ import os
 import torch.distributed as dist
 from .action_module import ActionModule
 from .action_fused import action_module_forward_opt as _action_forward_opt
+from .dit_fused import (
+    fused_rmsnorm_tf_rope as _fused_rmsnorm_tf_rope,
+    fused_adaln as _fused_adaln,
+    fused_gated_residual as _fused_gated_residual,
+)
 from .fa3_tf_attn import fa3_available as _fa3_tf_available, fa3_teacher_forcing_attention as _fa3_tf_attn
 
 # wan 1.3B model has a weird channel / head configurations and require max-autotune to work with flexattention
@@ -122,63 +127,76 @@ class CausalWanSelfAttention(nn.Module):
             cache_start = current_start
 
         # query, key, value function
-        def qkv_fn(x):
-            q = self.norm_q(self.q(x)).view(b, s, n, d)
-            k = self.norm_k(self.k(x)).view(b, s, n, d)
-            v = self.v(x).view(b, s, n, d)
-            return q, k, v
-
-        q, k, v = qkv_fn(x) # B, F, HW, C
-
-        if kv_cache is None:
-            # ---- Teacher-Forcing-aware rope application ----
-            # When teacher forcing is enabled in _forward_train, x is the
-            # concatenation of (clean, noisy) along the sequence dim, so
-            # s == 2 * (f * h * w).  `rope_apply` internally only handles
-            # the first f*h*w tokens -- any extra tokens beyond that are
-            # returned UNCHANGED with no positional encoding.  So a naive
-            # single call would leave the entire noisy half without rope,
-            # silently destroying the TF supervision signal.
-            #
-            # Here we detect the TF case via the 2x sequence length and
-            # call rope_apply twice (once per half) so both halves share
-            # the same positional encoding (noisy_k lines up with clean_k).
-            # Non-TF paths are unchanged.
+        _use_fused_qk_rope = (
+            kv_cache is None
+            and self.qk_norm
+            and os.environ.get("FORGEWM_OPT_FUSED_DIT_OPS", "0") == "1"
+            and x.is_cuda
+        )
+        if _use_fused_qk_rope:
             if grid_sizes.ndim == 1:
                 tokens_per_sample = int(grid_sizes[0].item() * grid_sizes[1].item() * grid_sizes[2].item())
             else:
-                # [B, 3]: take the first sample (all samples share shape in this codebase)
                 gs0 = grid_sizes[0].tolist()
                 tokens_per_sample = int(gs0[0] * gs0[1] * gs0[2])
-
             is_tf = (s == 2 * tokens_per_sample)
-
-            if is_tf:
-                q_clean, q_noisy = torch.chunk(q, 2, dim=1)
-                k_clean, k_noisy = torch.chunk(k, 2, dim=1)
-                rq_clean = rope_apply(q_clean, grid_sizes, freqs).type_as(v)
-                rq_noisy = rope_apply(q_noisy, grid_sizes, freqs).type_as(v)
-                rk_clean = rope_apply(k_clean, grid_sizes, freqs).type_as(v)
-                rk_noisy = rope_apply(k_noisy, grid_sizes, freqs).type_as(v)
-                roped_query = torch.cat([rq_clean, rq_noisy], dim=1)
-                roped_key = torch.cat([rk_clean, rk_noisy], dim=1)
-
-                # One-time debug print on the first forward pass to confirm the
-                # TF branch is actually entered.  Guarded by a class-level flag
-                # so we only print once per rank across all blocks/steps.
-                if not getattr(CausalWanSelfAttention, "_tf_branch_logged", False):
-                    import torch.distributed as _dist
-                    _rank = _dist.get_rank() if _dist.is_initialized() else 0
-                    if _rank == 0:
-                        print(
-                            f"[CausalWanSelfAttention] TF rope branch active: "
-                            f"s={s}, tokens_per_sample={tokens_per_sample}, "
-                            f"clean/noisy halves={q_clean.shape[1]} each"
-                        )
-                    CausalWanSelfAttention._tf_branch_logged = True
+            if is_tf or s == tokens_per_sample:
+                roped_query = _fused_rmsnorm_tf_rope(
+                    self.q(x), self.norm_q.weight, freqs, grid_sizes, n, self.norm_q.eps
+                )
+                roped_key = _fused_rmsnorm_tf_rope(
+                    self.k(x), self.norm_k.weight, freqs, grid_sizes, n, self.norm_k.eps
+                )
+                v = self.v(x).view(b, s, n, d)
+                q = roped_query
+                k = roped_key
             else:
-                roped_query = rope_apply(q, grid_sizes, freqs).type_as(v)
-                roped_key = rope_apply(k, grid_sizes, freqs).type_as(v)
+                _use_fused_qk_rope = False
+
+        if not _use_fused_qk_rope:
+            def qkv_fn(x):
+                q = self.norm_q(self.q(x)).view(b, s, n, d)
+                k = self.norm_k(self.k(x)).view(b, s, n, d)
+                v = self.v(x).view(b, s, n, d)
+                return q, k, v
+
+            q, k, v = qkv_fn(x) # B, F, HW, C
+
+        if kv_cache is None:
+            if not _use_fused_qk_rope:
+                # ---- Teacher-Forcing-aware rope application ----
+                if grid_sizes.ndim == 1:
+                    tokens_per_sample = int(grid_sizes[0].item() * grid_sizes[1].item() * grid_sizes[2].item())
+                else:
+                    # [B, 3]: take the first sample (all samples share shape in this codebase)
+                    gs0 = grid_sizes[0].tolist()
+                    tokens_per_sample = int(gs0[0] * gs0[1] * gs0[2])
+
+                is_tf = (s == 2 * tokens_per_sample)
+
+                if is_tf:
+                    q_clean, q_noisy = torch.chunk(q, 2, dim=1)
+                    k_clean, k_noisy = torch.chunk(k, 2, dim=1)
+                    rq_clean = rope_apply(q_clean, grid_sizes, freqs).type_as(v)
+                    rq_noisy = rope_apply(q_noisy, grid_sizes, freqs).type_as(v)
+                    rk_clean = rope_apply(k_clean, grid_sizes, freqs).type_as(v)
+                    rk_noisy = rope_apply(k_noisy, grid_sizes, freqs).type_as(v)
+                    roped_query = torch.cat([rq_clean, rq_noisy], dim=1)
+                    roped_key = torch.cat([rk_clean, rk_noisy], dim=1)
+
+                    if not getattr(CausalWanSelfAttention, "_tf_branch_logged", False):
+                        import torch.distributed as _dist
+                        _rank = _dist.get_rank() if _dist.is_initialized() else 0
+                        if _rank == 0:
+                            print(
+                                f"[CausalWanSelfAttention] TF rope branch active: "
+                                f"s={s}, tokens_per_sample={tokens_per_sample}, "
+                                f"clean/noisy halves={q_clean.shape[1]} each"
+                            )
+                        CausalWanSelfAttention._tf_branch_logged = True
+                else:
+                    roped_query = rope_apply(q, grid_sizes, freqs).type_as(v)
+                    roped_key = rope_apply(k, grid_sizes, freqs).type_as(v)
 
             if (
                 is_tf
@@ -382,16 +400,25 @@ class CausalWanAttentionBlock(nn.Module):
         assert e.ndim == 4
         num_frames, frame_seqlen = e.shape[1], x.shape[1] // e.shape[1]
         
+        _use_fused_dit = os.environ.get("FORGEWM_OPT_FUSED_DIT_OPS", "0") == "1" and x.is_cuda
+
         e = (self.modulation.unsqueeze(1) + e).chunk(6, dim=2)
-        
+
         self.self_attn._opt_num_frame_per_block = num_frame_per_block
+        if _use_fused_dit:
+            x_sa_in = _fused_adaln(x, e[1], e[0], num_frames, frame_seqlen, self.norm1.eps)
+        else:
+            x_sa_in = (self.norm1(x).unflatten(dim=1, sizes=(num_frames, frame_seqlen)) * (1 + e[1]) + e[0]).flatten(1, 2)
+
         y = self.self_attn(
-            (self.norm1(x).unflatten(dim=1, sizes=(num_frames, frame_seqlen)) * (1 + e[1]) + e[0]).flatten(1, 2),
+            x_sa_in,
             seq_lens, grid_sizes,
             freqs, block_mask, kv_cache, current_start, cache_start)
 
-
-        x = x + (y.unflatten(dim=1, sizes=(num_frames, frame_seqlen)) * e[2]).flatten(1, 2)
+        if _use_fused_dit:
+            x = _fused_gated_residual(x, y, e[2], num_frames, frame_seqlen)
+        else:
+            x = x + (y.unflatten(dim=1, sizes=(num_frames, frame_seqlen)) * e[2]).flatten(1, 2)
 
         # cross-attention & ffn function
         def cross_attn_ffn(x, context, e, mouse_cond, keyboard_cond, block_mask_mouse, block_mask_keyboard, kv_cache_mouse=None, kv_cache_keyboard=None, crossattn_cache=None, start_frame=0, use_rope_keyboard=False, num_frame_per_block=3, has_clean_x=False):
@@ -475,6 +502,9 @@ class CausalWanAttentionBlock(nn.Module):
 
                 def _run_action_and_ffn(x_in, e4, e3, e5):
                     x_act = _call_action_mod(x_in)
+                    if _use_fused_dit:
+                        y_ffn = self.ffn(_fused_adaln(x_act, e4, e3, num_frames, frame_seqlen, self.norm2.eps))
+                        return _fused_gated_residual(x_act, y_ffn, e5, num_frames, frame_seqlen)
                     y_ffn = self.ffn(
                         (self.norm2(x_act).unflatten(dim=1, sizes=(num_frames,
                          frame_seqlen)) * (1 + e4) + e3).flatten(1, 2)
@@ -574,19 +604,27 @@ class CausalWanAttentionBlock(nn.Module):
 
             if _do_ckpt_ffn:
                 def _run_ffn(x_in, e4, e3):
+                    if _use_fused_dit:
+                        return self.ffn(_fused_adaln(x_in, e4, e3, num_frames, frame_seqlen, self.norm2.eps))
                     return self.ffn(
                         (self.norm2(x_in).unflatten(dim=1, sizes=(num_frames,
                          frame_seqlen)) * (1 + e4) + e3).flatten(1, 2)
                     )
                 y = torch.utils.checkpoint.checkpoint(_run_ffn, x, e[4], e[3], use_reentrant=False)
             else:
-                y = self.ffn(
-                    (self.norm2(x).unflatten(dim=1, sizes=(num_frames,
-                     frame_seqlen)) * (1 + e[4]) + e[3]).flatten(1, 2)
-                )
+                if _use_fused_dit:
+                    y = self.ffn(_fused_adaln(x, e[4], e[3], num_frames, frame_seqlen, self.norm2.eps))
+                else:
+                    y = self.ffn(
+                        (self.norm2(x).unflatten(dim=1, sizes=(num_frames,
+                         frame_seqlen)) * (1 + e[4]) + e[3]).flatten(1, 2)
+                    )
 
-            x = x + (y.unflatten(dim=1, sizes=(num_frames,
-                     frame_seqlen)) * e[5]).flatten(1, 2)
+            if _use_fused_dit:
+                x = _fused_gated_residual(x, y, e[5], num_frames, frame_seqlen)
+            else:
+                x = x + (y.unflatten(dim=1, sizes=(num_frames,
+                         frame_seqlen)) * e[5]).flatten(1, 2)
             return x
         assert grid_sizes.ndim == 1
         x = cross_attn_ffn(

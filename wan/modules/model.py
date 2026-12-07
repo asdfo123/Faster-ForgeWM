@@ -1,4 +1,5 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
+import os
 import math
 import numpy as np
 import torch
@@ -84,6 +85,9 @@ class WanRMSNorm(nn.Module):
         Args:
             x(Tensor): Shape [B, L, C]
         """
+        if os.environ.get("FORGEWM_OPT_FUSED_DIT_OPS", "0") == "1" and x.is_cuda:
+            from .dit_fused import fused_rmsnorm
+            return fused_rmsnorm(x, self.weight, self.eps)
         return self._norm(x.float()).type_as(x) * self.weight
 
     def _norm(self, x):
