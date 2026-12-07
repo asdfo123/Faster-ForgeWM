@@ -24,7 +24,9 @@ from .dit_fused import (
     fused_rmsnorm_tf_rope as _fused_rmsnorm_tf_rope,
     fused_adaln as _fused_adaln,
     fused_gated_residual as _fused_gated_residual,
+    fused_gelu_tanh_linear as _fused_gelu_tanh_linear,
 )
+from .cpu_offload import AsyncBlockOffloader as _AsyncBlockOffloader
 from .fa3_tf_attn import fa3_available as _fa3_tf_available, fa3_teacher_forcing_attention as _fa3_tf_attn
 
 # wan 1.3B model has a weird channel / head configurations and require max-autotune to work with flexattention
@@ -434,6 +436,13 @@ class CausalWanAttentionBlock(nn.Module):
                 if _ckpt_ffn_env:
                     _do_ckpt_ffn = (_ckpt_whole <= self.block_idx < _ckpt_whole + int(_ckpt_ffn_env))
 
+            _use_fused_ffn = os.environ.get("FORGEWM_OPT_FUSED_FFN_GELU", "0") == "1" and x.is_cuda
+
+            def _apply_ffn(h_in):
+                if _use_fused_ffn:
+                    return _fused_gelu_tanh_linear(self.ffn[0](h_in), self.ffn[2].weight, self.ffn[2].bias)
+                return self.ffn(h_in)
+
             if _do_ckpt_action and _do_ckpt_ffn and self.action_model is not None:
                 assert mouse_cond is not None or keyboard_cond is not None
                 action_is_causal = (
@@ -503,9 +512,9 @@ class CausalWanAttentionBlock(nn.Module):
                 def _run_action_and_ffn(x_in, e4, e3, e5):
                     x_act = _call_action_mod(x_in)
                     if _use_fused_dit:
-                        y_ffn = self.ffn(_fused_adaln(x_act, e4, e3, num_frames, frame_seqlen, self.norm2.eps))
+                        y_ffn = _apply_ffn(_fused_adaln(x_act, e4, e3, num_frames, frame_seqlen, self.norm2.eps))
                         return _fused_gated_residual(x_act, y_ffn, e5, num_frames, frame_seqlen)
-                    y_ffn = self.ffn(
+                    y_ffn = _apply_ffn(
                         (self.norm2(x_act).unflatten(dim=1, sizes=(num_frames,
                          frame_seqlen)) * (1 + e4) + e3).flatten(1, 2)
                     )
@@ -605,17 +614,17 @@ class CausalWanAttentionBlock(nn.Module):
             if _do_ckpt_ffn:
                 def _run_ffn(x_in, e4, e3):
                     if _use_fused_dit:
-                        return self.ffn(_fused_adaln(x_in, e4, e3, num_frames, frame_seqlen, self.norm2.eps))
-                    return self.ffn(
+                        return _apply_ffn(_fused_adaln(x_in, e4, e3, num_frames, frame_seqlen, self.norm2.eps))
+                    return _apply_ffn(
                         (self.norm2(x_in).unflatten(dim=1, sizes=(num_frames,
                          frame_seqlen)) * (1 + e4) + e3).flatten(1, 2)
                     )
                 y = torch.utils.checkpoint.checkpoint(_run_ffn, x, e[4], e[3], use_reentrant=False)
             else:
                 if _use_fused_dit:
-                    y = self.ffn(_fused_adaln(x, e[4], e[3], num_frames, frame_seqlen, self.norm2.eps))
+                    y = _apply_ffn(_fused_adaln(x, e[4], e[3], num_frames, frame_seqlen, self.norm2.eps))
                 else:
-                    y = self.ffn(
+                    y = _apply_ffn(
                         (self.norm2(x).unflatten(dim=1, sizes=(num_frames,
                          frame_seqlen)) * (1 + e[4]) + e[3]).flatten(1, 2)
                     )
@@ -1324,6 +1333,26 @@ class CausalWanModel(ModelMixin, ConfigMixin, FromOriginalModelMixin, PeftAdapte
 
         _ckpt_blocks_env = os.environ.get("FORGEWM_OPT_GRAD_CKPT_BLOCKS", "")
         _ckpt_blocks = int(_ckpt_blocks_env) if _ckpt_blocks_env != "" else len(self.blocks)
+        _use_cpu_offload = (
+            os.environ.get("FORGEWM_OPT_CPU_ACT_OFFLOAD", "0") == "1"
+            and torch.is_grad_enabled()
+            and x.is_cuda
+        )
+        _offloader = None
+        _offload_blocks = 0
+        if _use_cpu_offload:
+            _offload_blocks = int(os.environ.get("FORGEWM_OPT_CPU_OFFLOAD_BLOCKS", "26"))
+            _cap_mb = int(os.environ.get("FORGEWM_OPT_CPU_OFFLOAD_CAP_MB", "2200"))
+            _offloader = getattr(self, "_opt_cpu_offloader", None)
+            if _offloader is None or _offloader.device != x.device:
+                _offloader = _AsyncBlockOffloader(
+                    device=x.device,
+                    min_bytes=60_000_000,
+                    cap_bytes_per_block=_cap_mb * 1024 * 1024,
+                )
+                self._opt_cpu_offloader = _offloader
+            _offloader.reset_step()
+
         for block_idx, block in enumerate(self.blocks):
             if torch.is_grad_enabled() and self.gradient_checkpointing and block_idx < _ckpt_blocks:
                 x = torch.utils.checkpoint.checkpoint(
@@ -1331,8 +1360,26 @@ class CausalWanModel(ModelMixin, ConfigMixin, FromOriginalModelMixin, PeftAdapte
                     x, **kwargs,
                     use_reentrant=False,
                 )
+            elif _offloader is not None and block_idx < _offload_blocks:
+                _offloader.wait_d2h_lag(block_idx, lag=2)
+                pack_h, unpack_h, clear_live = _offloader.make_block_hooks(block_idx)
+                try:
+                    with torch.autograd.graph.saved_tensors_hooks(pack_h, unpack_h):
+                        x = block(x, **kwargs)
+                finally:
+                    clear_live()
             else:
                 x = block(x, **kwargs)
+
+            # Register 1-block-ahead backward prefetch hook on output of block_idx
+            # (fires when backward ENTERS block_idx -> prefetches block_idx - 1 during block_idx's bwd!)
+            if _offloader is not None and block_idx >= 1 and (block_idx - 1) < _offload_blocks and x.requires_grad:
+                _prev_idx = block_idx - 1
+                x.register_hook(lambda _grad, _off=_offloader, _t=_prev_idx: _off.prefetch_block(_t))
+            # If the very last block itself is offloaded, prefetch it upon entering backward of the output
+            if _offloader is not None and block_idx == len(self.blocks) - 1 and block_idx < _offload_blocks and x.requires_grad:
+                _cur_idx = block_idx
+                x.register_hook(lambda _grad, _off=_offloader, _t=_cur_idx: _off.prefetch_block(_t))
 
         if clean_x is not None:
             x = x[:, x.shape[1] // 2:]

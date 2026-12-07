@@ -502,3 +502,80 @@ class _FusedGatedResidualFn(torch.autograd.Function):
 
 def fused_gated_residual(x, y, gate, num_frames: int, frame_seqlen: int):
     return _FusedGatedResidualFn.apply(x, y, gate, num_frames, frame_seqlen)
+
+
+# ---------------------------------------------------------------------------
+# 5. Memory-saving Fused GELU(tanh) + Linear2 for FFN (saves h only, NOT gelu(h) -> -662 MB/block!)
+# ---------------------------------------------------------------------------
+
+@triton.jit
+def _gelu_tanh_recompute_and_bwd_kernel(
+    H_ptr, DG_ptr, G_out_ptr, DH_out_ptr,
+    N_ELEM,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < N_ELEM
+
+    z = tl.load(H_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    dg = tl.load(DG_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+
+    k = 0.7978845608028654  # sqrt(2/pi)
+    z_c = tl.maximum(tl.minimum(z, 20.0), -20.0)
+    z2 = z_c * z_c
+    inner = k * (z_c + 0.044715 * z_c * z2)
+    th = tl.extra.cuda.libdevice.tanh(inner)
+    g = tl.where(z > 20.0, z, tl.where(z < -20.0, 0.0, 0.5 * z * (1.0 + th)))
+    sech2 = 1.0 - th * th
+    dgelu_mid = 0.5 * (1.0 + th) + 0.5 * z_c * sech2 * k * (1.0 + 3.0 * 0.044715 * z2)
+    dgelu = tl.where(z > 20.0, 1.0, tl.where(z < -20.0, 0.0, dgelu_mid))
+    dh = dg * dgelu
+
+    tl.store(G_out_ptr + offs, g.to(G_out_ptr.dtype.element_ty), mask=mask)
+    tl.store(DH_out_ptr + offs, dh.to(DH_out_ptr.dtype.element_ty), mask=mask)
+
+
+class _FusedGeluTanhLinearFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, h, weight, bias):
+        # h: [B, S, ffn_dim] -> g = gelu_tanh(h) -> y = F.linear(g, weight, bias)
+        # Only saves h (not g!), cutting FFN activation memory in half (-662 MB/block).
+        g = torch.nn.functional.gelu(h, approximate='tanh')
+        y = torch.nn.functional.linear(g, weight, bias)
+        del g
+        ctx.save_for_backward(h, weight)
+        ctx.has_bias = bias is not None
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        h, weight = ctx.saved_tensors
+        orig_shape = h.shape
+        ffn_dim = orig_shape[-1]
+        dim = dy.shape[-1]
+        dy_2d = dy.contiguous().view(-1, dim)
+
+        # 1. dg = dy @ weight  ([M, ffn_dim])
+        dg = torch.matmul(dy_2d, weight)
+
+        # 2. Single-pass Triton kernel: recompute g = gelu_tanh(h) AND overwrite dg in-place with dh!
+        h_flat = h.contiguous().view(-1)
+        dg_flat = dg.view(-1)
+        g_tmp = torch.empty_like(h_flat)
+        N_ELEM = h_flat.numel()
+        BLOCK = 1024
+        grid = (triton.cdiv(N_ELEM, BLOCK),)
+        _gelu_tanh_recompute_and_bwd_kernel[grid](
+            h_flat, dg_flat, g_tmp, dg_flat, N_ELEM=N_ELEM, BLOCK=BLOCK, num_warps=4,
+        )
+
+        # 3. dw = dy^T @ g_tmp, db = dy.sum(0)
+        dw = torch.matmul(dy_2d.t(), g_tmp.view(-1, ffn_dim))
+        del g_tmp
+        db = dy_2d.sum(dim=0) if ctx.has_bias else None
+        return dg.view(orig_shape), dw, db
+
+
+def fused_gelu_tanh_linear(h, weight, bias):
+    return _FusedGeluTanhLinearFn.apply(h, weight, bias)
