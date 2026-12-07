@@ -16,6 +16,7 @@ from diffusers.models.modeling_utils import ModelMixin
 import torch.nn as nn
 import torch
 import math
+import os
 import torch.distributed as dist
 from .action_module import ActionModule
 
@@ -283,6 +284,7 @@ class CausalWanAttentionBlock(nn.Module):
         self.qk_norm = qk_norm
         self.cross_attn_norm = cross_attn_norm
         self.eps = eps
+        self.block_idx = block_idx
         if len(action_config) != 0 and block_idx in action_config['blocks']:
             self.action_model = ActionModule(**action_config, local_attn_size=self.local_attn_size)
         else:
@@ -354,6 +356,59 @@ class CausalWanAttentionBlock(nn.Module):
         # cross-attention & ffn function
         def cross_attn_ffn(x, context, e, mouse_cond, keyboard_cond, block_mask_mouse, block_mask_keyboard, kv_cache_mouse=None, kv_cache_keyboard=None, crossattn_cache=None, start_frame=0, use_rope_keyboard=False, num_frame_per_block=3, has_clean_x=False):
             x = x + self.cross_attn(self.norm3(x.to(context.dtype)), context, crossattn_cache=crossattn_cache)
+            _ckpt_action_env = os.environ.get("FORGEWM_OPT_GRAD_CKPT_ACTION_BLOCKS", "")
+            _ckpt_ffn_env = os.environ.get("FORGEWM_OPT_GRAD_CKPT_FFN_BLOCKS", "")
+            _do_ckpt_action = False
+            _do_ckpt_ffn = False
+            if (_ckpt_action_env or _ckpt_ffn_env) and torch.is_grad_enabled() and kv_cache is None:
+                _ckpt_whole = int(os.environ.get("FORGEWM_OPT_GRAD_CKPT_BLOCKS", "30") or "30")
+                if _ckpt_action_env:
+                    _do_ckpt_action = (_ckpt_whole <= self.block_idx < _ckpt_whole + int(_ckpt_action_env))
+                if _ckpt_ffn_env:
+                    _do_ckpt_ffn = (_ckpt_whole <= self.block_idx < _ckpt_whole + int(_ckpt_ffn_env))
+
+            if _do_ckpt_action and _do_ckpt_ffn and self.action_model is not None:
+                assert mouse_cond is not None or keyboard_cond is not None
+                action_is_causal = (
+                    block_mask_mouse is not None
+                    or block_mask_keyboard is not None
+                    or kv_cache_mouse is not None
+                    or kv_cache_keyboard is not None
+                )
+                def _run_action_and_ffn(x_in, e4, e3, e5):
+                    if has_clean_x:
+                        half = x_in.shape[1] // 2
+                        x_clean = self.action_model(
+                            x_in[:, :half].to(context.dtype),
+                            grid_sizes[0], grid_sizes[1], grid_sizes[2],
+                            mouse_cond, keyboard_cond, block_mask_mouse, block_mask_keyboard,
+                            is_causal=action_is_causal, use_rope_keyboard=use_rope_keyboard,
+                            num_frame_per_block=num_frame_per_block,
+                        )
+                        x_noisy = self.action_model(
+                            x_in[:, half:].to(context.dtype),
+                            grid_sizes[0], grid_sizes[1], grid_sizes[2],
+                            mouse_cond, keyboard_cond, block_mask_mouse, block_mask_keyboard,
+                            is_causal=action_is_causal, use_rope_keyboard=use_rope_keyboard,
+                            num_frame_per_block=num_frame_per_block,
+                        )
+                        x_act = torch.cat([x_clean, x_noisy], dim=1)
+                    else:
+                        x_act = self.action_model(
+                            x_in.to(context.dtype),
+                            grid_sizes[0], grid_sizes[1], grid_sizes[2],
+                            mouse_cond, keyboard_cond, block_mask_mouse, block_mask_keyboard,
+                            is_causal=action_is_causal, kv_cache_mouse=kv_cache_mouse,
+                            kv_cache_keyboard=kv_cache_keyboard, start_frame=start_frame,
+                            use_rope_keyboard=use_rope_keyboard, num_frame_per_block=num_frame_per_block,
+                        )
+                    y_ffn = self.ffn(
+                        (self.norm2(x_act).unflatten(dim=1, sizes=(num_frames,
+                         frame_seqlen)) * (1 + e4) + e3).flatten(1, 2)
+                    )
+                    return x_act + (y_ffn.unflatten(dim=1, sizes=(num_frames, frame_seqlen)) * e5).flatten(1, 2)
+                return torch.utils.checkpoint.checkpoint(_run_action_and_ffn, x, e[4], e[3], e[5], use_reentrant=False)
+
             if self.action_model is not None:
                 assert mouse_cond is not None or keyboard_cond is not None
                 action_is_causal = (
@@ -362,57 +417,70 @@ class CausalWanAttentionBlock(nn.Module):
                     or kv_cache_mouse is not None
                     or kv_cache_keyboard is not None
                 )
-                if has_clean_x:
-                    half = x.shape[1] // 2
-                    x_clean = self.action_model(
-                        x[:, :half].to(context.dtype),
-                        grid_sizes[0],
-                        grid_sizes[1],
-                        grid_sizes[2],
-                        mouse_cond,
-                        keyboard_cond,
-                        block_mask_mouse,
-                        block_mask_keyboard,
-                        is_causal=action_is_causal,
-                        use_rope_keyboard=use_rope_keyboard,
-                        num_frame_per_block=num_frame_per_block,
-                    )
-                    x_noisy = self.action_model(
-                        x[:, half:].to(context.dtype),
-                        grid_sizes[0],
-                        grid_sizes[1],
-                        grid_sizes[2],
-                        mouse_cond,
-                        keyboard_cond,
-                        block_mask_mouse,
-                        block_mask_keyboard,
-                        is_causal=action_is_causal,
-                        use_rope_keyboard=use_rope_keyboard,
-                        num_frame_per_block=num_frame_per_block,
-                    )
-                    x = torch.cat([x_clean, x_noisy], dim=1)
+                def _run_action(x_in):
+                    if has_clean_x:
+                        half = x_in.shape[1] // 2
+                        x_clean = self.action_model(
+                            x_in[:, :half].to(context.dtype),
+                            grid_sizes[0],
+                            grid_sizes[1],
+                            grid_sizes[2],
+                            mouse_cond,
+                            keyboard_cond,
+                            block_mask_mouse,
+                            block_mask_keyboard,
+                            is_causal=action_is_causal,
+                            use_rope_keyboard=use_rope_keyboard,
+                            num_frame_per_block=num_frame_per_block,
+                        )
+                        x_noisy = self.action_model(
+                            x_in[:, half:].to(context.dtype),
+                            grid_sizes[0],
+                            grid_sizes[1],
+                            grid_sizes[2],
+                            mouse_cond,
+                            keyboard_cond,
+                            block_mask_mouse,
+                            block_mask_keyboard,
+                            is_causal=action_is_causal,
+                            use_rope_keyboard=use_rope_keyboard,
+                            num_frame_per_block=num_frame_per_block,
+                        )
+                        return torch.cat([x_clean, x_noisy], dim=1)
+                    else:
+                        return self.action_model(
+                            x_in.to(context.dtype),
+                            grid_sizes[0],
+                            grid_sizes[1],
+                            grid_sizes[2],
+                            mouse_cond,
+                            keyboard_cond,
+                            block_mask_mouse,
+                            block_mask_keyboard,
+                            is_causal=action_is_causal,
+                            kv_cache_mouse=kv_cache_mouse,
+                            kv_cache_keyboard=kv_cache_keyboard,
+                            start_frame=start_frame,
+                            use_rope_keyboard=use_rope_keyboard,
+                            num_frame_per_block=num_frame_per_block,
+                        )
+                if _do_ckpt_action:
+                    x = torch.utils.checkpoint.checkpoint(_run_action, x, use_reentrant=False)
                 else:
-                    x = self.action_model(
-                        x.to(context.dtype),
-                        grid_sizes[0],
-                        grid_sizes[1],
-                        grid_sizes[2],
-                        mouse_cond,
-                        keyboard_cond,
-                        block_mask_mouse,
-                        block_mask_keyboard,
-                        is_causal=action_is_causal,
-                        kv_cache_mouse=kv_cache_mouse,
-                        kv_cache_keyboard=kv_cache_keyboard,
-                        start_frame=start_frame,
-                        use_rope_keyboard=use_rope_keyboard,
-                        num_frame_per_block=num_frame_per_block,
-                    )
+                    x = _run_action(x)
 
-            y = self.ffn(
-                (self.norm2(x).unflatten(dim=1, sizes=(num_frames,
-                 frame_seqlen)) * (1 + e[4]) + e[3]).flatten(1, 2)
-            )
+            if _do_ckpt_ffn:
+                def _run_ffn(x_in, e4, e3):
+                    return self.ffn(
+                        (self.norm2(x_in).unflatten(dim=1, sizes=(num_frames,
+                         frame_seqlen)) * (1 + e4) + e3).flatten(1, 2)
+                    )
+                y = torch.utils.checkpoint.checkpoint(_run_ffn, x, e[4], e[3], use_reentrant=False)
+            else:
+                y = self.ffn(
+                    (self.norm2(x).unflatten(dim=1, sizes=(num_frames,
+                     frame_seqlen)) * (1 + e[4]) + e[3]).flatten(1, 2)
+                )
 
             x = x + (y.unflatten(dim=1, sizes=(num_frames,
                      frame_seqlen)) * e[5]).flatten(1, 2)
@@ -1113,8 +1181,10 @@ class CausalWanModel(ModelMixin, ConfigMixin, FromOriginalModelMixin, PeftAdapte
                 return module(*inputs, **kwargs)
             return custom_forward
 
-        for block in self.blocks:
-            if torch.is_grad_enabled() and self.gradient_checkpointing:
+        _ckpt_blocks_env = os.environ.get("FORGEWM_OPT_GRAD_CKPT_BLOCKS", "")
+        _ckpt_blocks = int(_ckpt_blocks_env) if _ckpt_blocks_env != "" else len(self.blocks)
+        for block_idx, block in enumerate(self.blocks):
+            if torch.is_grad_enabled() and self.gradient_checkpointing and block_idx < _ckpt_blocks:
                 x = torch.utils.checkpoint.checkpoint(
                     create_custom_forward(block),
                     x, **kwargs,

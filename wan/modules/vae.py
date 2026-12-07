@@ -589,7 +589,7 @@ class WanVAE_(nn.Module):
         return x
 
     def _build_zero_pad_prefix_plan(self, first_frame, num_pixel_frames):
-        """Calibrate exact per-stage steady-state zero-frame cache (no RNG touched)."""
+        """Calibrate exact per-stage steady-state zero-frame cache (streaming, low VRAM, zero RNG)."""
         enc = self.encoder
         iter_ = 1 + (num_pixel_frames - 1) // 4
         b, c, _, h, w = first_frame.shape
@@ -613,45 +613,38 @@ class WanVAE_(nn.Module):
         grid = torch.arange(b * c * h * w, device=device, dtype=torch.float32).reshape(b, c, 1, h, w)
         probe_a = torch.sin(grid * 0.0137).to(dtype)
         probe_b = torch.cos(grid * 0.0293).to(dtype)
+        del grid
 
-        def _trace(frame0):
-            self.clear_cache()
-            stage_outs = []
-            for i in range(iter_):
-                self._enc_conv_idx = [0]
-                inp = frame0 if i == 0 else zero_chunk4
-                rec = []
-                _ = self._run_encoder_stages(inp, 0, self._enc_feat_map, self._enc_conv_idx, record_stages=rec)
-                stage_outs.append(rec)
-            self.clear_cache()
-            return stage_outs
+        # Run both probes chunk-by-chunk in lockstep so only 1 chunk's activations live in VRAM
+        n_conv = count_conv3d(enc)
+        fc_a = [None] * n_conv
+        fc_b = [None] * n_conv
 
-        outs_a = _trace(probe_a)
-        outs_b = _trace(probe_b)
+        cutoffs = [None] * n_prefix_stages
+        const_outs = [None] * n_prefix_stages
 
-        # Find exact chunk K_s from which stage s is bitwise input-independent AND time-constant
-        cutoffs = []
-        const_outs = []
-        for s in range(n_prefix_stages):
-            k_s = None
-            for i in range(1, iter_):
-                if torch.equal(outs_a[i][s], outs_b[i][s]):
-                    if k_s is None:
-                        k_s = i
-                else:
-                    k_s = None
-            if k_s is not None and k_s < iter_:
-                # Verify time-constancy across all remaining chunks [k_s, iter_)
-                ref_t = outs_a[k_s][s]
-                if all(torch.equal(outs_a[j][s], ref_t) for j in range(k_s, iter_)):
-                    cutoffs.append(k_s)
-                    const_outs.append(ref_t.clone())
-                else:
-                    cutoffs.append(None)
-                    const_outs.append(None)
-            else:
-                cutoffs.append(None)
-                const_outs.append(None)
+        for i in range(iter_):
+            rec_a, rec_b = [], []
+            inp_a = probe_a if i == 0 else zero_chunk4
+            inp_b = probe_b if i == 0 else zero_chunk4
+            _ = self._run_encoder_stages(inp_a, 0, fc_a, [0], record_stages=rec_a)
+            _ = self._run_encoder_stages(inp_b, 0, fc_b, [0], record_stages=rec_b)
+            if i >= 1:
+                for s in range(n_prefix_stages):
+                    if torch.equal(rec_a[s], rec_b[s]):
+                        if cutoffs[s] is None:
+                            cutoffs[s] = i
+                            const_outs[s] = rec_a[s].clone()
+                        elif not torch.equal(rec_a[s], const_outs[s]):
+                            # Input-independent at i, but not yet time-constant; restart from i
+                            cutoffs[s] = i
+                            const_outs[s] = rec_a[s].clone()
+                    else:
+                        cutoffs[s] = None
+                        const_outs[s] = None
+            del rec_a, rec_b
+
+        del fc_a, fc_b, probe_a, probe_b
 
         # Enforce monotonicity and build per-chunk entry stage plan
         start_stage_per_chunk = [0]
@@ -663,6 +656,12 @@ class WanVAE_(nn.Module):
                 else:
                     break
             start_stage_per_chunk.append(start_s)
+
+        # Free const_outs for stages never jumped into
+        used_sources = {s0 - 1 for s0 in start_stage_per_chunk if s0 > 0}
+        for s in range(n_prefix_stages):
+            if s not in used_sources:
+                const_outs[s] = None
 
         return {
             'iter': iter_,
