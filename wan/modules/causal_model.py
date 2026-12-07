@@ -19,6 +19,7 @@ import math
 import os
 import torch.distributed as dist
 from .action_module import ActionModule
+from .fa3_tf_attn import fa3_available as _fa3_tf_available, fa3_teacher_forcing_attention as _fa3_tf_attn
 
 # wan 1.3B model has a weird channel / head configurations and require max-autotune to work with flexattention
 # see https://github.com/pytorch/pytorch/issues/133254
@@ -178,32 +179,69 @@ class CausalWanSelfAttention(nn.Module):
                 roped_query = rope_apply(q, grid_sizes, freqs).type_as(v)
                 roped_key = rope_apply(k, grid_sizes, freqs).type_as(v)
 
-            padded_length = math.ceil(q.shape[1] / 128) * 128 - q.shape[1]
-            padded_roped_query = torch.cat(
-                [roped_query,
-                    torch.zeros([q.shape[0], padded_length, q.shape[2], q.shape[3]],
-                                device=q.device, dtype=v.dtype)],
-                dim=1
-            )
+            if (
+                is_tf
+                and os.environ.get("FORGEWM_OPT_FA3_TF_SELF_ATTN", "0") == "1"
+                and _fa3_tf_available()
+            ):
+                gs_list = grid_sizes.tolist() if grid_sizes.ndim == 1 else grid_sizes[0].tolist()
+                f_len, h_len, w_len = int(gs_list[0]), int(gs_list[1]), int(gs_list[2])
+                nfpb = int(getattr(self, "_opt_num_frame_per_block", 3))
+                if f_len % nfpb == 0:
+                    num_blocks = f_len // nfpb
+                    block_size = nfpb * h_len * w_len
+                    x = _fa3_tf_attn(roped_query, roped_key, v, num_blocks, block_size)
+                else:
+                    padded_length = math.ceil(q.shape[1] / 128) * 128 - q.shape[1]
+                    padded_roped_query = torch.cat(
+                        [roped_query,
+                            torch.zeros([q.shape[0], padded_length, q.shape[2], q.shape[3]],
+                                        device=q.device, dtype=v.dtype)],
+                        dim=1
+                    )
+                    padded_roped_key = torch.cat(
+                        [roped_key, torch.zeros([k.shape[0], padded_length, k.shape[2], k.shape[3]],
+                                                device=k.device, dtype=v.dtype)],
+                        dim=1
+                    )
+                    padded_v = torch.cat(
+                        [v, torch.zeros([v.shape[0], padded_length, v.shape[2], v.shape[3]],
+                                        device=v.device, dtype=v.dtype)],
+                        dim=1
+                    )
+                    x = flex_attention(
+                        query=padded_roped_query.transpose(2, 1),
+                        key=padded_roped_key.transpose(2, 1),
+                        value=padded_v.transpose(2, 1),
+                        block_mask=block_mask
+                    )[:, :, :-padded_length].transpose(2, 1)
+            else:
+                padded_length = math.ceil(q.shape[1] / 128) * 128 - q.shape[1]
+                padded_roped_query = torch.cat(
+                    [roped_query,
+                        torch.zeros([q.shape[0], padded_length, q.shape[2], q.shape[3]],
+                                    device=q.device, dtype=v.dtype)],
+                    dim=1
+                )
 
-            padded_roped_key = torch.cat(
-                [roped_key, torch.zeros([k.shape[0], padded_length, k.shape[2], k.shape[3]],
-                                        device=k.device, dtype=v.dtype)],
-                dim=1
-            )
+                padded_roped_key = torch.cat(
+                    [roped_key, torch.zeros([k.shape[0], padded_length, k.shape[2], k.shape[3]],
+                                            device=k.device, dtype=v.dtype)],
+                    dim=1
+                )
 
-            padded_v = torch.cat(
-                [v, torch.zeros([v.shape[0], padded_length, v.shape[2], v.shape[3]],
-                                device=v.device, dtype=v.dtype)],
-                dim=1
-            )
+                padded_v = torch.cat(
+                    [v, torch.zeros([v.shape[0], padded_length, v.shape[2], v.shape[3]],
+                                    device=v.device, dtype=v.dtype)],
+                    dim=1
+                )
 
-            x = flex_attention(
-                query=padded_roped_query.transpose(2, 1), # after: B, HW, F, C
-                key=padded_roped_key.transpose(2, 1),
-                value=padded_v.transpose(2, 1),
-                block_mask=block_mask
-            )[:, :, :-padded_length].transpose(2, 1)
+                x = flex_attention(
+                    query=padded_roped_query.transpose(2, 1), # after: B, HW, F, C
+                    key=padded_roped_key.transpose(2, 1),
+                    value=padded_v.transpose(2, 1),
+                    block_mask=block_mask
+                )[:, :, :-padded_length].transpose(2, 1)
         else:
             assert grid_sizes.ndim == 1
             frame_seqlen = math.prod(grid_sizes[1:]).item()
@@ -345,6 +383,7 @@ class CausalWanAttentionBlock(nn.Module):
         
         e = (self.modulation.unsqueeze(1) + e).chunk(6, dim=2)
         
+        self.self_attn._opt_num_frame_per_block = num_frame_per_block
         y = self.self_attn(
             (self.norm1(x).unflatten(dim=1, sizes=(num_frames, frame_seqlen)) * (1 + e[1]) + e[0]).flatten(1, 2),
             seq_lens, grid_sizes,

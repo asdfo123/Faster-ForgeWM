@@ -1,4 +1,5 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
+import os
 import torch
 
 try:
@@ -9,9 +10,17 @@ try:
             return False
         device_name = torch.cuda.get_device_name(0).lower()
         return "h100" in device_name or "hopper" in device_name
+
+    def is_sm90_gpu():
+        if not torch.cuda.is_available():
+            return False
+        return torch.cuda.get_device_capability(0)[0] == 9
+
     FLASH_ATTN_3_AVAILABLE = is_hopper_gpu()
+    FLASH_ATTN_3_SM90_AVAILABLE = is_sm90_gpu()
 except ModuleNotFoundError:
     FLASH_ATTN_3_AVAILABLE = False
+    FLASH_ATTN_3_SM90_AVAILABLE = False
 
 try:
     import flash_attn
@@ -66,6 +75,32 @@ def flash_attention(
 
     def half(x):
         return x if x.dtype in half_dtypes else x.to(dtype)
+
+    # Fast dense SM90 FlashAttention-3 path (recognizes H20 SM90 and avoids varlen cu_seqlens H2D copies)
+    if (
+        os.environ.get("FORGEWM_OPT_FA3_CROSS_ATTN", "0") == "1"
+        and FLASH_ATTN_3_SM90_AVAILABLE
+        and (version is None or version == 3)
+        and q_lens is None
+        and k_lens is None
+        and dropout_p == 0.0
+        and window_size == (-1, -1)
+    ):
+        v_h = half(v)
+        q_h = half(q).to(v_h.dtype)
+        k_h = half(k).to(v_h.dtype)
+        if q_scale is not None:
+            q_h = q_h * q_scale
+        det = deterministic or torch.are_deterministic_algorithms_enabled()
+        x = flash_attn_interface.flash_attn_func(
+            q=q_h,
+            k=k_h,
+            v=v_h,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            deterministic=det,
+        )[0]
+        return x.type(out_dtype)
 
     # preprocess query
     if q_lens is None:
