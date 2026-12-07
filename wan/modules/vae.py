@@ -542,6 +542,207 @@ class WanVAE_(nn.Module):
         self.clear_cache()
         return mu
 
+    def _run_encoder_stages(self, x, start_stage, feat_cache, feat_idx, record_stages=None):
+        """Run Encoder3d starting at stage `start_stage` (0=conv1, 1..M=downsamples, M+1=middle+head)."""
+        enc = self.encoder
+        n_down = len(enc.downsamples)
+        if start_stage == 0:
+            idx = feat_idx[0]
+            cache_x = x[:, :, -CACHE_T:, :, :].clone()
+            if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
+                cache_x = torch.cat([
+                    feat_cache[idx][:, :, -1, :, :].unsqueeze(2).to(cache_x.device),
+                    cache_x,
+                ], dim=2)
+            x = enc.conv1(x, feat_cache[idx])
+            feat_cache[idx] = cache_x
+            feat_idx[0] += 1
+            if record_stages is not None:
+                record_stages.append(x.clone())
+
+        down_start = max(0, start_stage - 1)
+        for li in range(down_start, n_down):
+            x = enc.downsamples[li](x, feat_cache, feat_idx)
+            if record_stages is not None:
+                record_stages.append(x.clone())
+
+        for layer in enc.middle:
+            if isinstance(layer, ResidualBlock):
+                x = layer(x, feat_cache, feat_idx)
+            else:
+                x = layer(x)
+
+        for layer in enc.head:
+            if isinstance(layer, CausalConv3d):
+                idx = feat_idx[0]
+                cache_x = x[:, :, -CACHE_T:, :, :].clone()
+                if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
+                    cache_x = torch.cat([
+                        feat_cache[idx][:, :, -1, :, :].unsqueeze(2).to(cache_x.device),
+                        cache_x,
+                    ], dim=2)
+                x = layer(x, feat_cache[idx])
+                feat_cache[idx] = cache_x
+                feat_idx[0] += 1
+            else:
+                x = layer(x)
+        return x
+
+    def _build_zero_pad_prefix_plan(self, first_frame, num_pixel_frames):
+        """Calibrate exact per-stage steady-state zero-frame cache (no RNG touched)."""
+        enc = self.encoder
+        iter_ = 1 + (num_pixel_frames - 1) // 4
+        b, c, _, h, w = first_frame.shape
+        device, dtype = first_frame.device, first_frame.dtype
+
+        # Precompute feat_cache slot offset for each stage
+        offsets = [0]
+        cur = 1  # conv1 uses 1 slot
+        for layer in enc.downsamples:
+            offsets.append(cur)
+            if isinstance(layer, ResidualBlock):
+                cur += sum(1 for sub in layer.residual if isinstance(sub, CausalConv3d))
+            elif isinstance(layer, Resample) and layer.mode == 'downsample3d':
+                cur += 1
+        offsets.append(cur)  # start of middle+head
+        n_prefix_stages = 1 + len(enc.downsamples)
+
+        zero_chunk4 = torch.zeros(b, c, 4, h, w, device=device, dtype=dtype)
+
+        # Two deterministic, full-range distinct first frames (touches zero RNG state)
+        grid = torch.arange(b * c * h * w, device=device, dtype=torch.float32).reshape(b, c, 1, h, w)
+        probe_a = torch.sin(grid * 0.0137).to(dtype)
+        probe_b = torch.cos(grid * 0.0293).to(dtype)
+
+        def _trace(frame0):
+            self.clear_cache()
+            stage_outs = []
+            for i in range(iter_):
+                self._enc_conv_idx = [0]
+                inp = frame0 if i == 0 else zero_chunk4
+                rec = []
+                _ = self._run_encoder_stages(inp, 0, self._enc_feat_map, self._enc_conv_idx, record_stages=rec)
+                stage_outs.append(rec)
+            self.clear_cache()
+            return stage_outs
+
+        outs_a = _trace(probe_a)
+        outs_b = _trace(probe_b)
+
+        # Find exact chunk K_s from which stage s is bitwise input-independent AND time-constant
+        cutoffs = []
+        const_outs = []
+        for s in range(n_prefix_stages):
+            k_s = None
+            for i in range(1, iter_):
+                if torch.equal(outs_a[i][s], outs_b[i][s]):
+                    if k_s is None:
+                        k_s = i
+                else:
+                    k_s = None
+            if k_s is not None and k_s < iter_:
+                # Verify time-constancy across all remaining chunks [k_s, iter_)
+                ref_t = outs_a[k_s][s]
+                if all(torch.equal(outs_a[j][s], ref_t) for j in range(k_s, iter_)):
+                    cutoffs.append(k_s)
+                    const_outs.append(ref_t.clone())
+                else:
+                    cutoffs.append(None)
+                    const_outs.append(None)
+            else:
+                cutoffs.append(None)
+                const_outs.append(None)
+
+        # Enforce monotonicity and build per-chunk entry stage plan
+        start_stage_per_chunk = [0]
+        for i in range(1, iter_):
+            start_s = 0
+            for s in range(n_prefix_stages):
+                if cutoffs[s] is not None and i >= cutoffs[s]:
+                    start_s = s + 1
+                else:
+                    break
+            start_stage_per_chunk.append(start_s)
+
+        return {
+            'iter': iter_,
+            'offsets': offsets,
+            'start_stage': start_stage_per_chunk,
+            'const_outs': const_outs,
+            'zero_chunk4': zero_chunk4,
+            'cutoffs': cutoffs,
+        }
+
+    def encode_zero_padded(self, first_frame, num_pixel_frames, scale):
+        """Bitwise-exact causal encode of cat([first_frame, zeros(num_pixel_frames-1)], dim=2)."""
+        if getattr(self, '_zero_pad_disabled', False) or first_frame.shape[2] != 1 or (num_pixel_frames - 1) % 4 != 0:
+            b, c, _, h, w = first_frame.shape
+            pad = torch.zeros(b, c, num_pixel_frames - 1, h, w, device=first_frame.device, dtype=first_frame.dtype)
+            return self.encode(torch.cat([first_frame, pad], dim=2), scale)
+
+        cache = getattr(self, '_zero_pad_cache', None)
+        if cache is None:
+            cache = {}
+            self._zero_pad_cache = cache
+
+        key = (
+            tuple(first_frame.shape),
+            num_pixel_frames,
+            first_frame.dtype,
+            first_frame.device,
+            torch.are_deterministic_algorithms_enabled(),
+        )
+        plan = cache.get(key)
+        need_verify = False
+        if plan is None:
+            plan = self._build_zero_pad_prefix_plan(first_frame, num_pixel_frames)
+            cache[key] = plan
+            need_verify = True
+
+        self.clear_cache()
+        outs = []
+        iter_ = plan['iter']
+        offsets = plan['offsets']
+        start_stages = plan['start_stage']
+        const_outs = plan['const_outs']
+        zero_chunk4 = plan['zero_chunk4']
+
+        for i in range(iter_):
+            s0 = start_stages[i]
+            self._enc_conv_idx = [offsets[s0]]
+            if i == 0:
+                inp = first_frame
+            elif s0 == 0:
+                inp = zero_chunk4
+            else:
+                inp = const_outs[s0 - 1]
+            out_i = self._run_encoder_stages(inp, s0, self._enc_feat_map, self._enc_conv_idx)
+            outs.append(out_i)
+
+        out = torch.cat(outs, dim=2)
+        mu, log_var = self.conv1(out).chunk(2, dim=1)
+        if isinstance(scale[0], torch.Tensor):
+            mu = (mu - scale[0].view(1, self.z_dim, 1, 1, 1)) * scale[1].view(
+                1, self.z_dim, 1, 1, 1)
+        else:
+            mu = (mu - scale[0]) * scale[1]
+        self.clear_cache()
+
+        if need_verify:
+            b, c, _, h, w = first_frame.shape
+            pad = torch.zeros(b, c, num_pixel_frames - 1, h, w, device=first_frame.device, dtype=first_frame.dtype)
+            ref_mu = self.encode(torch.cat([first_frame, pad], dim=2), scale)
+            if not torch.equal(mu, ref_mu):
+                max_diff = (mu.float() - ref_mu.float()).abs().max().item()
+                logging.warning(
+                    f"[FORGEWM_OPT_VAE_PREFIX_CACHE] Live bitwise check failed (max_diff={max_diff}); disabling."
+                )
+                self._zero_pad_disabled = True
+                cache.pop(key, None)
+                return ref_mu
+
+        return mu
+
     def decode(self, z, scale):
         self.clear_cache()
         # z: [b,c,t,h,w]

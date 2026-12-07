@@ -537,14 +537,19 @@ class Trainer:
                 t_after_decode = _make_timer()
                 # (2) first-frame + zero-padding in pixel space
                 first_frame = pixels[:, 0:1].to(self.dtype)        # [B, 1, 3, H_pix, W_pix]
-                pad_pix = torch.zeros(
-                    B, num_pixel_frames - 1, 3, H_pix, W_pix,
-                    device=self.device, dtype=self.dtype,
-                )
-                padded_pixels_BTCHW = torch.cat([first_frame, pad_pix], dim=1)
-                padded_pixels_BCTHW = padded_pixels_BTCHW.permute(0, 2, 1, 3, 4)
-                # (3) VAE encode -> img_cond latent [B, F, 16, H, W]
-                img_cond = self.model.vae.encode_to_latent(padded_pixels_BCTHW).to(self.dtype)
+                if os.environ.get("FORGEWM_OPT_VAE_PREFIX_CACHE", "0") == "1":
+                    img_cond = self.model.vae.encode_first_frame_zero_padded(
+                        first_frame, num_pixel_frames
+                    ).to(self.dtype)
+                else:
+                    pad_pix = torch.zeros(
+                        B, num_pixel_frames - 1, 3, H_pix, W_pix,
+                        device=self.device, dtype=self.dtype,
+                    )
+                    padded_pixels_BTCHW = torch.cat([first_frame, pad_pix], dim=1)
+                    padded_pixels_BCTHW = padded_pixels_BTCHW.permute(0, 2, 1, 3, 4)
+                    # (3) VAE encode -> img_cond latent [B, F, 16, H, W]
+                    img_cond = self.model.vae.encode_to_latent(padded_pixels_BCTHW).to(self.dtype)
                 t_after_encode = _make_timer()
             assert img_cond.shape == (B, F, C, H, W), (
                 f"img_cond shape {tuple(img_cond.shape)} != expected {(B, F, C, H, W)}"

@@ -72,6 +72,23 @@ class WanVAEWrapper(nn.Module):
         output = output.permute(0, 2, 1, 3, 4)
         return output
 
+    def encode_first_frame_zero_padded(self, first_frame_btchw: torch.Tensor, num_pixel_frames: int) -> torch.Tensor:
+        """Bitwise-exact VAE encode for [first_frame, zeros x (num_pixel_frames - 1)]."""
+        device, dtype = first_frame_btchw.device, first_frame_btchw.dtype
+        scale = [
+            self.mean.to(device=device, dtype=dtype),
+            1.0 / self.std.to(device=device, dtype=dtype),
+        ]
+        # first_frame_btchw: [B, 1, C, H, W] -> [B, C, 1, H, W]
+        first_bcthw = first_frame_btchw.permute(0, 2, 1, 3, 4)
+        output = [
+            self.model.encode_zero_padded(u.unsqueeze(0), num_pixel_frames, scale).float().squeeze(0)
+            for u in first_bcthw
+        ]
+        output = torch.stack(output, dim=0)
+        output = output.permute(0, 2, 1, 3, 4)
+        return output
+
     def decode_to_pixel(self, latent: torch.Tensor, use_cache: bool = False) -> torch.Tensor:
         target_dtype = next(self.model.parameters()).dtype
         latent = latent.to(dtype=target_dtype)
