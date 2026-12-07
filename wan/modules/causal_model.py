@@ -19,6 +19,7 @@ import math
 import os
 import torch.distributed as dist
 from .action_module import ActionModule
+from .action_fused import action_module_forward_opt as _action_forward_opt
 from .fa3_tf_attn import fa3_available as _fa3_tf_available, fa3_teacher_forcing_attention as _fa3_tf_attn
 
 # wan 1.3B model has a weird channel / head configurations and require max-autotune to work with flexattention
@@ -414,7 +415,37 @@ class CausalWanAttentionBlock(nn.Module):
                     or kv_cache_mouse is not None
                     or kv_cache_keyboard is not None
                 )
-                def _run_action_and_ffn(x_in, e4, e3, e5):
+                def _call_action_mod(x_in):
+                    _use_action_opt = (
+                        os.environ.get("FORGEWM_OPT_ACTION_OPT", "0") == "1"
+                        and action_is_causal
+                        and kv_cache_mouse is None
+                        and kv_cache_keyboard is None
+                        and use_rope_keyboard
+                        and start_frame == 0
+                        and self.action_model.local_attn_size == -1
+                        and int(grid_sizes[0]) <= 32
+                    )
+                    if _use_action_opt:
+                        if has_clean_x:
+                            b_in, l_in, c_in = x_in.shape
+                            x_batched = x_in.to(context.dtype).view(b_in * 2, l_in // 2, c_in)
+                            out_b = _action_forward_opt(
+                                self.action_model,
+                                x_batched,
+                                grid_sizes[0], grid_sizes[1], grid_sizes[2],
+                                mouse_cond, keyboard_cond,
+                                num_frame_per_block=num_frame_per_block,
+                            )
+                            return out_b.view(b_in, l_in, c_in)
+                        else:
+                            return _action_forward_opt(
+                                self.action_model,
+                                x_in.to(context.dtype),
+                                grid_sizes[0], grid_sizes[1], grid_sizes[2],
+                                mouse_cond, keyboard_cond,
+                                num_frame_per_block=num_frame_per_block,
+                            )
                     if has_clean_x:
                         half = x_in.shape[1] // 2
                         x_clean = self.action_model(
@@ -431,9 +462,9 @@ class CausalWanAttentionBlock(nn.Module):
                             is_causal=action_is_causal, use_rope_keyboard=use_rope_keyboard,
                             num_frame_per_block=num_frame_per_block,
                         )
-                        x_act = torch.cat([x_clean, x_noisy], dim=1)
+                        return torch.cat([x_clean, x_noisy], dim=1)
                     else:
-                        x_act = self.action_model(
+                        return self.action_model(
                             x_in.to(context.dtype),
                             grid_sizes[0], grid_sizes[1], grid_sizes[2],
                             mouse_cond, keyboard_cond, block_mask_mouse, block_mask_keyboard,
@@ -441,6 +472,9 @@ class CausalWanAttentionBlock(nn.Module):
                             kv_cache_keyboard=kv_cache_keyboard, start_frame=start_frame,
                             use_rope_keyboard=use_rope_keyboard, num_frame_per_block=num_frame_per_block,
                         )
+
+                def _run_action_and_ffn(x_in, e4, e3, e5):
+                    x_act = _call_action_mod(x_in)
                     y_ffn = self.ffn(
                         (self.norm2(x_act).unflatten(dim=1, sizes=(num_frames,
                          frame_seqlen)) * (1 + e4) + e3).flatten(1, 2)
@@ -457,6 +491,36 @@ class CausalWanAttentionBlock(nn.Module):
                     or kv_cache_keyboard is not None
                 )
                 def _run_action(x_in):
+                    _use_action_opt = (
+                        os.environ.get("FORGEWM_OPT_ACTION_OPT", "0") == "1"
+                        and action_is_causal
+                        and kv_cache_mouse is None
+                        and kv_cache_keyboard is None
+                        and use_rope_keyboard
+                        and start_frame == 0
+                        and self.action_model.local_attn_size == -1
+                        and int(grid_sizes[0]) <= 32
+                    )
+                    if _use_action_opt:
+                        if has_clean_x:
+                            b_in, l_in, c_in = x_in.shape
+                            x_batched = x_in.to(context.dtype).view(b_in * 2, l_in // 2, c_in)
+                            out_b = _action_forward_opt(
+                                self.action_model,
+                                x_batched,
+                                grid_sizes[0], grid_sizes[1], grid_sizes[2],
+                                mouse_cond, keyboard_cond,
+                                num_frame_per_block=num_frame_per_block,
+                            )
+                            return out_b.view(b_in, l_in, c_in)
+                        else:
+                            return _action_forward_opt(
+                                self.action_model,
+                                x_in.to(context.dtype),
+                                grid_sizes[0], grid_sizes[1], grid_sizes[2],
+                                mouse_cond, keyboard_cond,
+                                num_frame_per_block=num_frame_per_block,
+                            )
                     if has_clean_x:
                         half = x_in.shape[1] // 2
                         x_clean = self.action_model(
