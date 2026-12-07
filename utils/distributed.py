@@ -53,6 +53,9 @@ def fsdp_wrap(module, sharding_strategy="full", mixed_precision=False, wrap_stra
         "no_shard": ShardingStrategy.NO_SHARD,
     }[sharding_strategy]
 
+    _fsdp_extra = {}
+    if os.environ.get("FORGEWM_OPT_L0_RUNTIME", "0") == "1":
+        _fsdp_extra["forward_prefetch"] = True
     module = FSDP(
         module,
         auto_wrap_policy=auto_wrap_policy,
@@ -62,7 +65,8 @@ def fsdp_wrap(module, sharding_strategy="full", mixed_precision=False, wrap_stra
         limit_all_gathers=True,
         use_orig_params=True,
         cpu_offload=CPUOffload(offload_params=cpu_offload),
-        sync_module_states=False  # Load ckpt on rank 0 and sync to other ranks
+        sync_module_states=False,  # Load ckpt on rank 0 and sync to other ranks
+        **_fsdp_extra,
     )
     return module
 

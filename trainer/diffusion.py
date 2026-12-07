@@ -27,6 +27,8 @@ class Trainer:
         # Step 1: Initialize the distributed training environment (rank, seed, dtype, logging etc.)
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
+        if os.environ.get("FORGEWM_OPT_L0_RUNTIME", "0") == "1":
+            gc.disable()
 
         launch_distributed_job()
         global_rank = dist.get_rank()
@@ -111,12 +113,16 @@ class Trainer:
         self.model.vae = self.model.vae.to(
             device=self.device, dtype=torch.bfloat16 if config.mixed_precision else torch.float32)
 
+        _adamw_kwargs = {}
+        if os.environ.get("FORGEWM_OPT_FUSED_ADAMW", "0") == "1":
+            _adamw_kwargs["fused"] = True
         self.generator_optimizer = torch.optim.AdamW(
             [param for param in self.model.generator.parameters()
              if param.requires_grad],
             lr=config.lr,
             betas=(config.beta1, config.beta2),
-            weight_decay=config.weight_decay
+            weight_decay=config.weight_decay,
+            **_adamw_kwargs
         )
 
         # Step 3: Initialize the dataloader
@@ -137,11 +143,16 @@ class Trainer:
         self.dataset = dataset
         sampler = torch.utils.data.distributed.DistributedSampler(
             dataset, shuffle=True, drop_last=True)
+        _dl_kwargs = {}
+        if os.environ.get("FORGEWM_OPT_L0_RUNTIME", "0") == "1":
+            _dl_kwargs["pin_memory"] = True
+            _dl_kwargs["persistent_workers"] = True
         dataloader = torch.utils.data.DataLoader(
             dataset,
             batch_size=config.batch_size,
             sampler=sampler,
-            num_workers=8)
+            num_workers=8,
+            **_dl_kwargs)
 
         if dist.get_rank() == 0:
             print("DATASET SIZE %d" % len(dataset))
@@ -389,7 +400,16 @@ class Trainer:
     def train_one_step(self, batch):
         self.log_iters = 1
 
-        if self.step % 20 == 0:
+        _l0_opt = os.environ.get("FORGEWM_OPT_L0_RUNTIME", "0") == "1"
+        _next_step = self.step + 1
+        _next_do_diag = self.is_main_process and (
+            _next_step <= 10
+            or (_next_step <= 50 and _next_step % 5 == 0)
+            or _next_step % 50 == 0
+        )
+        _skip_step_sync = _l0_opt and self.disable_wandb and not _next_do_diag
+
+        if (not _l0_opt) and self.step % 20 == 0:
             torch.cuda.empty_cache()
 
         # ─── Diagnostics: per-step, per-section timings ──────────────
@@ -398,6 +418,8 @@ class Trainer:
         # cond_concat, batch up the VAE, etc.  Keep this cheap: a few
         # CUDA events and a single python dict.
         def _make_timer():
+            if _skip_step_sync:
+                return None
             e = torch.cuda.Event(enable_timing=True)
             e.record()
             return e
@@ -413,7 +435,7 @@ class Trainer:
         text_prompts = batch["prompts"]
         if not self.config.load_raw_video:  # precomputed latent
             clean_latent = batch["clean_latent"].to(
-                device=self.device, dtype=self.dtype)
+                device=self.device, dtype=self.dtype, non_blocking=_l0_opt)
         else:  # encode raw video to latent
             frames = batch["frames"].to(
                 device=self.device, dtype=self.dtype)
@@ -477,8 +499,8 @@ class Trainer:
             if "mouse_condition" in batch and "keyboard_condition" in batch:
                 # Use real action data from dataset
                 conditional_dict["mouse_condition"] = batch["mouse_condition"].to(
-                    device=self.device, dtype=self.dtype)
-                kbd = batch["keyboard_condition"].to(device=self.device, dtype=self.dtype)
+                    device=self.device, dtype=self.dtype, non_blocking=_l0_opt)
+                kbd = batch["keyboard_condition"].to(device=self.device, dtype=self.dtype, non_blocking=_l0_opt)
                 # Pad keyboard to target dim if needed (e.g. 4->6 for MG2 base model)
                 if kbd.shape[-1] < target_keyboard_dim:
                     from utils.dataset import ActionLatentLMDBDataset
@@ -609,30 +631,35 @@ class Trainer:
         self.generator_optimizer.step()
 
         t_after_opt = _make_timer()
-        torch.cuda.synchronize()  # make the Event timings valid
+        if not _skip_step_sync:
+            torch.cuda.synchronize()  # make the Event timings valid
 
         # Increment the step since we finished gradient update
         self.step += 1
 
-        wandb_loss_dict = {
-            "generator_loss": generator_loss.item(),
-            "generator_grad_norm": generator_grad_norm.item(),
-        }
+        if _skip_step_sync:
+            wandb_loss_dict = {}
+            timings = {}
+        else:
+            wandb_loss_dict = {
+                "generator_loss": generator_loss.item(),
+                "generator_grad_norm": generator_grad_norm.item(),
+            }
 
-        # ─── Timing breakdown (always log, it's cheap) ───────────────
-        timings = {
-            "timing/data_load_ms": _elapsed_ms(t_step_start, t_after_load),
-            "timing/clip_ms": _elapsed_ms(t_after_load, t_after_clip),
-            "timing/vae_total_ms": _elapsed_ms(t_before_vae, t_after_cond),
-            "timing/forward_ms": _elapsed_ms(t_after_cond, t_after_forward),
-            "timing/backward_ms": _elapsed_ms(t_after_forward, t_after_backward),
-            "timing/optimizer_ms": _elapsed_ms(t_after_backward, t_after_opt),
-            "timing/step_total_ms": _elapsed_ms(t_step_start, t_after_opt),
-        }
-        if t_after_decode is not None and t_after_encode is not None:
-            timings["timing/vae_decode_ms"] = _elapsed_ms(t_before_vae, t_after_decode)
-            timings["timing/vae_encode_ms"] = _elapsed_ms(t_after_decode, t_after_encode)
-        wandb_loss_dict.update(timings)
+            # ─── Timing breakdown (always log, it's cheap) ───────────────
+            timings = {
+                "timing/data_load_ms": _elapsed_ms(t_step_start, t_after_load),
+                "timing/clip_ms": _elapsed_ms(t_after_load, t_after_clip),
+                "timing/vae_total_ms": _elapsed_ms(t_before_vae, t_after_cond),
+                "timing/forward_ms": _elapsed_ms(t_after_cond, t_after_forward),
+                "timing/backward_ms": _elapsed_ms(t_after_forward, t_after_backward),
+                "timing/optimizer_ms": _elapsed_ms(t_after_backward, t_after_opt),
+                "timing/step_total_ms": _elapsed_ms(t_step_start, t_after_opt),
+            }
+            if t_after_decode is not None and t_after_encode is not None:
+                timings["timing/vae_decode_ms"] = _elapsed_ms(t_before_vae, t_after_decode)
+                timings["timing/vae_encode_ms"] = _elapsed_ms(t_after_decode, t_after_encode)
+            wandb_loss_dict.update(timings)
 
         # ─── Rich diagnostics every 5 steps for the first 50, then every 50 ───
         # These are the real signals of whether the model is actually learning

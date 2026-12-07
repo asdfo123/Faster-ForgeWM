@@ -117,7 +117,12 @@ class WanVAEWrapper(nn.Module):
 
         first_frame = pixel[:, 0].float()
         target_device = first_frame.device
-        self.clip.model.to(target_device)
+        if os.environ.get("FORGEWM_OPT_L0_RUNTIME", "0") == "1":
+            if getattr(self, "_clip_device", None) != target_device:
+                self.clip.model.to(target_device)
+                self._clip_device = target_device
+        else:
+            self.clip.model.to(target_device)
         videos = [img[:, None, :, :] for img in first_frame]
         with torch.no_grad():
             visual_context = self.clip.visual(videos)
