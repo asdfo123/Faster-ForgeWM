@@ -1,5 +1,6 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
 import logging
+import os
 
 import torch
 import torch.cuda.amp as amp
@@ -674,6 +675,17 @@ class WanVAE_(nn.Module):
 
     def encode_zero_padded(self, first_frame, num_pixel_frames, scale):
         """Bitwise-exact causal encode of cat([first_frame, zeros(num_pixel_frames-1)], dim=2)."""
+        if (
+            os.environ.get("FORGEWM_OPT_VAE_FAST_CONV", "0") == "1"
+            and first_frame.is_cuda
+            and first_frame.shape[0] == 1
+            and first_frame.shape[2] == 1
+            and (num_pixel_frames - 1) % 4 == 0
+            and not self.training
+        ):
+            from wan.modules.vae_fast import fast_encode_zero_padded
+            return fast_encode_zero_padded(self, first_frame, num_pixel_frames, scale)
+
         if getattr(self, '_zero_pad_disabled', False) or first_frame.shape[2] != 1 or (num_pixel_frames - 1) % 4 != 0:
             b, c, _, h, w = first_frame.shape
             pad = torch.zeros(b, c, num_pixel_frames - 1, h, w, device=first_frame.device, dtype=first_frame.dtype)
@@ -743,6 +755,15 @@ class WanVAE_(nn.Module):
         return mu
 
     def decode(self, z, scale):
+        if (
+            os.environ.get("FORGEWM_OPT_VAE_FAST_CONV", "0") == "1"
+            and z.is_cuda
+            and z.shape[2] == 1
+            and not self.training
+        ):
+            from wan.modules.vae_fast import fast_decode_1f
+            return fast_decode_1f(self, z, scale)
+
         self.clear_cache()
         # z: [b,c,t,h,w]
         if isinstance(scale[0], torch.Tensor):
