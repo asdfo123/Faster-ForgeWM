@@ -25,6 +25,7 @@ from .dit_fused import (
     fused_adaln as _fused_adaln,
     fused_gated_residual as _fused_gated_residual,
     fused_gelu_tanh_linear as _fused_gelu_tanh_linear,
+    fused_layernorm_affine as _fused_layernorm_affine,
 )
 from .cpu_offload import AsyncBlockOffloader as _AsyncBlockOffloader
 from .fa3_tf_attn import fa3_available as _fa3_tf_available, fa3_teacher_forcing_attention as _fa3_tf_attn
@@ -424,7 +425,11 @@ class CausalWanAttentionBlock(nn.Module):
 
         # cross-attention & ffn function
         def cross_attn_ffn(x, context, e, mouse_cond, keyboard_cond, block_mask_mouse, block_mask_keyboard, kv_cache_mouse=None, kv_cache_keyboard=None, crossattn_cache=None, start_frame=0, use_rope_keyboard=False, num_frame_per_block=3, has_clean_x=False):
-            x = x + self.cross_attn(self.norm3(x.to(context.dtype)), context, crossattn_cache=crossattn_cache)
+            if os.environ.get("FORGEWM_OPT_KERNEL_TUNING", "0") == "1" and x.is_cuda and isinstance(self.norm3, WanLayerNorm) and self.norm3.elementwise_affine:
+                x_n3 = _fused_layernorm_affine(x.to(context.dtype), self.norm3.weight, self.norm3.bias, self.norm3.eps)
+                x = x + self.cross_attn(x_n3, context, crossattn_cache=crossattn_cache)
+            else:
+                x = x + self.cross_attn(self.norm3(x.to(context.dtype)), context, crossattn_cache=crossattn_cache)
             _ckpt_action_env = os.environ.get("FORGEWM_OPT_GRAD_CKPT_ACTION_BLOCKS", "")
             _ckpt_ffn_env = os.environ.get("FORGEWM_OPT_GRAD_CKPT_FFN_BLOCKS", "")
             _do_ckpt_action = False

@@ -8,6 +8,7 @@ Eliminates:
 
 All backward reductions use fixed-chunk deterministic parallel reductions (ZERO atomics -> 100% bitwise deterministic).
 """
+import os
 import torch
 import triton
 import triton.language as tl
@@ -393,7 +394,7 @@ class _FusedAdaLNFn(torch.autograd.Function):
         B, L, C = x.shape
         F = ctx.num_frames
         S_f = ctx.frame_seqlen
-        N_SUB = 4
+        N_SUB = 20 if os.environ.get("FORGEWM_OPT_KERNEL_TUNING", "0") == "1" else 4
         dx = torch.empty_like(x)
         dsc_part = torch.empty((B * F, N_SUB, C), device=x.device, dtype=torch.float32)
         dsh_part = torch.empty((B * F, N_SUB, C), device=x.device, dtype=torch.float32)
@@ -488,7 +489,7 @@ class _FusedGatedResidualFn(torch.autograd.Function):
         B, L, C = y.shape
         F = ctx.num_frames
         S_f = ctx.frame_seqlen
-        N_SUB = 4
+        N_SUB = 16 if os.environ.get("FORGEWM_OPT_KERNEL_TUNING", "0") == "1" else 4
         dy = torch.empty_like(y)
         dg_part = torch.empty((B * F, N_SUB, C), device=y.device, dtype=torch.float32)
         _gated_res_bwd_kernel[(B * F, N_SUB)](
@@ -536,6 +537,33 @@ def _gelu_tanh_recompute_and_bwd_kernel(
     tl.store(DH_out_ptr + offs, dh.to(DH_out_ptr.dtype.element_ty), mask=mask)
 
 
+@triton.jit
+def _gelu_tanh_recompute_and_bwd_fast_kernel(
+    H_ptr, DG_ptr, G_out_ptr, DH_out_ptr,
+    N_ELEM,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < N_ELEM
+
+    z = tl.load(H_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    dg = tl.load(DG_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+
+    k = 0.7978845608028654  # sqrt(2/pi)
+    z_c = tl.maximum(tl.minimum(z, 15.0), -15.0)
+    z2 = z_c * z_c
+    inner = k * (z_c + 0.044715 * z_c * z2)
+    sig2 = tl.sigmoid(2.0 * inner)
+    g = tl.where(z > 15.0, z, tl.where(z < -15.0, 0.0, z * sig2))
+    dgelu_mid = sig2 + z_c * (2.0 * sig2 * (1.0 - sig2)) * k * (1.0 + 3.0 * 0.044715 * z2)
+    dgelu = tl.where(z > 15.0, 1.0, tl.where(z < -15.0, 0.0, dgelu_mid))
+    dh = dg * dgelu
+
+    tl.store(G_out_ptr + offs, g.to(G_out_ptr.dtype.element_ty), mask=mask)
+    tl.store(DH_out_ptr + offs, dh.to(DH_out_ptr.dtype.element_ty), mask=mask)
+
+
 class _FusedGeluTanhLinearFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, h, weight, bias):
@@ -564,11 +592,18 @@ class _FusedGeluTanhLinearFn(torch.autograd.Function):
         dg_flat = dg.view(-1)
         g_tmp = torch.empty_like(h_flat)
         N_ELEM = h_flat.numel()
-        BLOCK = 1024
-        grid = (triton.cdiv(N_ELEM, BLOCK),)
-        _gelu_tanh_recompute_and_bwd_kernel[grid](
-            h_flat, dg_flat, g_tmp, dg_flat, N_ELEM=N_ELEM, BLOCK=BLOCK, num_warps=4,
-        )
+        if os.environ.get("FORGEWM_OPT_KERNEL_TUNING", "0") == "1":
+            BLOCK = 2048
+            grid = (triton.cdiv(N_ELEM, BLOCK),)
+            _gelu_tanh_recompute_and_bwd_fast_kernel[grid](
+                h_flat, dg_flat, g_tmp, dg_flat, N_ELEM=N_ELEM, BLOCK=BLOCK, num_warps=4,
+            )
+        else:
+            BLOCK = 1024
+            grid = (triton.cdiv(N_ELEM, BLOCK),)
+            _gelu_tanh_recompute_and_bwd_kernel[grid](
+                h_flat, dg_flat, g_tmp, dg_flat, N_ELEM=N_ELEM, BLOCK=BLOCK, num_warps=4,
+            )
 
         # 3. dw = dy^T @ g_tmp, db = dy.sum(0)
         dw = torch.matmul(dy_2d.t(), g_tmp.view(-1, ffn_dim))
@@ -579,3 +614,106 @@ class _FusedGeluTanhLinearFn(torch.autograd.Function):
 
 def fused_gelu_tanh_linear(h, weight, bias):
     return _FusedGeluTanhLinearFn.apply(h, weight, bias)
+
+
+# ---------------------------------------------------------------------------
+# 6. Deterministic Fused Triton LayerNorm (affine, for norm3 & mouse_mlp[3])
+# ---------------------------------------------------------------------------
+
+@triton.jit
+def _layernorm_affine_fwd_kernel(
+    X_ptr, W_ptr, B_ptr, Y_ptr, Mean_ptr, Rstd_ptr,
+    C: tl.constexpr, EPS: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_C)
+    mask = cols < C
+    x = tl.load(X_ptr + row * C + cols, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(W_ptr + cols, mask=mask, other=1.0).to(tl.float32)
+    b = tl.load(B_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    mean = tl.sum(x, axis=0) * (1.0 / C)
+    xc = tl.where(mask, x - mean, 0.0)
+    rstd = tl.rsqrt(tl.sum(xc * xc, axis=0) * (1.0 / C) + EPS)
+    y = xc * rstd * w + b
+    tl.store(Y_ptr + row * C + cols, y.to(Y_ptr.dtype.element_ty), mask=mask)
+    tl.store(Mean_ptr + row, mean)
+    tl.store(Rstd_ptr + row, rstd)
+
+
+@triton.jit
+def _layernorm_affine_bwd_kernel(
+    X_ptr, Mean_ptr, Rstd_ptr, W_ptr, DO_ptr, DX_ptr, DW_p, DB_p,
+    M, C: tl.constexpr, N_CHUNKS: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    cid = tl.program_id(0)
+    chunk = (M + N_CHUNKS - 1) // N_CHUNKS
+    r0 = cid * chunk
+    r1 = tl.minimum(r0 + chunk, M)
+    cols = tl.arange(0, BLOCK_C)
+    mask = cols < C
+    w = tl.load(W_ptr + cols, mask=mask, other=1.0).to(tl.float32)
+    dw_acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+    db_acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+    for row in range(r0, r1):
+        x = tl.load(X_ptr + row * C + cols, mask=mask, other=0.0).to(tl.float32)
+        do = tl.load(DO_ptr + row * C + cols, mask=mask, other=0.0).to(tl.float32)
+        mean = tl.load(Mean_ptr + row)
+        rstd = tl.load(Rstd_ptr + row)
+        xhat = tl.where(mask, (x - mean) * rstd, 0.0)
+        dw_acc += do * xhat
+        db_acc += do
+        dy = tl.where(mask, do * w, 0.0)
+        c1 = tl.sum(dy, axis=0) * (1.0 / C)
+        c2 = tl.sum(dy * xhat, axis=0) * (1.0 / C)
+        dx = rstd * (dy - c1 - xhat * c2)
+        tl.store(DX_ptr + row * C + cols, dx.to(DX_ptr.dtype.element_ty), mask=mask)
+    tl.store(DW_p + cid * C + cols, dw_acc, mask=mask)
+    tl.store(DB_p + cid * C + cols, db_acc, mask=mask)
+
+
+class _FusedLayerNormAffineFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight, bias, eps: float):
+        x_c = x.contiguous()
+        orig_shape = x_c.shape
+        C = orig_shape[-1]
+        M = x_c.numel() // C
+        x_2d = x_c.view(M, C)
+        w_c = weight.contiguous()
+        b_c = bias.contiguous()
+        y_2d = torch.empty_like(x_2d)
+        mean = torch.empty((M,), device=x.device, dtype=torch.float32)
+        rstd = torch.empty((M,), device=x.device, dtype=torch.float32)
+        BLOCK_C = triton.next_power_of_2(C)
+        _layernorm_affine_fwd_kernel[(M,)](
+            x_2d, w_c, b_c, y_2d, mean, rstd, C=C, EPS=eps, BLOCK_C=BLOCK_C, num_warps=4,
+        )
+        ctx.save_for_backward(x_2d, mean, rstd, w_c)
+        ctx.orig_shape = orig_shape
+        ctx.C = C
+        ctx.BLOCK_C = BLOCK_C
+        ctx.w_dtype = weight.dtype
+        ctx.b_dtype = bias.dtype
+        return y_2d.view(orig_shape)
+
+    @staticmethod
+    def backward(ctx, do):
+        x_2d, mean, rstd, w_c = ctx.saved_tensors
+        M = x_2d.shape[0]
+        C = ctx.C
+        do_2d = do.contiguous().view(M, C)
+        dx_2d = torch.empty_like(x_2d)
+        N_CHUNKS = 156
+        dw_p = torch.empty((N_CHUNKS, C), device=x_2d.device, dtype=torch.float32)
+        db_p = torch.empty((N_CHUNKS, C), device=x_2d.device, dtype=torch.float32)
+        _layernorm_affine_bwd_kernel[(N_CHUNKS,)](
+            x_2d, mean, rstd, w_c, do_2d, dx_2d, dw_p, db_p,
+            M=M, C=C, N_CHUNKS=N_CHUNKS, BLOCK_C=ctx.BLOCK_C, num_warps=4,
+        )
+        dw = dw_p.sum(dim=0).to(ctx.w_dtype)
+        db = db_p.sum(dim=0).to(ctx.b_dtype)
+        return dx_2d.view(ctx.orig_shape), dw, db, None
+
+
+def fused_layernorm_affine(x, weight, bias, eps: float):
+    return _FusedLayerNormAffineFn.apply(x, weight, bias, eps)

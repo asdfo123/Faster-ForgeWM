@@ -12,6 +12,7 @@ Eliminates:
     mouse & keyboard temporal attention kernels (zero atomics -> 100% deterministic).
 """
 import math
+import os
 import torch
 import torch.nn.functional as F
 import triton
@@ -322,6 +323,156 @@ def _mouse_attn_bwd_kernel(
     tl.store(DQKV_ptr + base_qkv + 2 * stride_k, dv.to(DQKV_ptr.dtype.element_ty), mask=mask_t[:, None])
 
 
+@triton.jit
+def _mouse_attn_fwd_opt_kernel(
+    QKV_ptr, Cos_ptr, Sin_ptr,
+    Out_ptr, LSE_ptr,
+    T: tl.constexpr, S: tl.constexpr, H: tl.constexpr,
+    NFPB: tl.constexpr,
+    EPS: tl.constexpr,
+    T_PAD: tl.constexpr,
+    GROUP_S: tl.constexpr,
+):
+    # Grid: (B_eff * cdiv(S, GROUP_S) * H,) with h inner for L2 locality
+    pid = tl.program_id(0)
+    h = pid % H
+    rem = pid // H
+    n_groups = tl.cdiv(S, GROUP_S)
+    g = rem % n_groups
+    b = rem // n_groups
+
+    offs_t = tl.arange(0, T_PAD)
+    mask_t = offs_t < T
+    offs_d = tl.arange(0, 64)
+    offs_half = tl.arange(0, 32)
+
+    cos_h = tl.load(Cos_ptr + offs_t[:, None] * 64 + (offs_half[None, :] * 2), mask=mask_t[:, None], other=1.0).to(tl.float32)
+    sin_h = tl.load(Sin_ptr + offs_t[:, None] * 64 + (offs_half[None, :] * 2), mask=mask_t[:, None], other=0.0).to(tl.float32)
+
+    q_blk = offs_t[:, None] // NFPB
+    k_blk = offs_t[None, :] // NFPB
+    valid = (offs_t[:, None] < T) & (offs_t[None, :] < T) & (k_blk <= q_blk)
+
+    stride_b = T * S * 3 * H * 64
+    stride_t = S * 3 * H * 64
+    stride_s = 3 * H * 64
+    stride_k = H * 64
+
+    s_start = g * GROUP_S
+    for gi in range(GROUP_S):
+        s = s_start + gi
+        if s < S:
+            base_qkv = b * stride_b + offs_t[:, None] * stride_t + s * stride_s + h * 64 + offs_d[None, :]
+            q_raw = tl.load(QKV_ptr + base_qkv + 0 * stride_k, mask=mask_t[:, None], other=0.0).to(tl.float32)
+            k_raw = tl.load(QKV_ptr + base_qkv + 1 * stride_k, mask=mask_t[:, None], other=0.0).to(tl.float32)
+            v_bf16 = tl.load(QKV_ptr + base_qkv + 2 * stride_k, mask=mask_t[:, None], other=0.0)
+
+            rstd_q = tl.rsqrt(tl.sum(q_raw * q_raw, axis=1, keep_dims=True) * (1.0 / 64.0) + EPS)
+            rstd_k = tl.rsqrt(tl.sum(k_raw * k_raw, axis=1, keep_dims=True) * (1.0 / 64.0) + EPS)
+            q_norm = (q_raw * rstd_q).to(Out_ptr.dtype.element_ty).to(tl.float32)
+            k_norm = (k_raw * rstd_k).to(Out_ptr.dtype.element_ty).to(tl.float32)
+
+            q_r = _apply_rope_64(q_norm, cos_h, sin_h, T_PAD).to(Out_ptr.dtype.element_ty)
+            k_r = _apply_rope_64(k_norm, cos_h, sin_h, T_PAD).to(Out_ptr.dtype.element_ty)
+
+            qk = tl.dot(q_r, tl.trans(k_r)) * 0.125
+            qk_masked = tl.where(valid, qk, -1e9)
+
+            m = tl.max(qk_masked, axis=1)
+            p = tl.where(valid, tl.exp(qk_masked - m[:, None]), 0.0)
+            denom = tl.sum(p, axis=1)
+            lse = m + tl.log(tl.where(mask_t, denom, 1.0))
+            p = p / tl.where(mask_t, denom, 1.0)[:, None]
+
+            o = tl.dot(p.to(Out_ptr.dtype.element_ty), v_bf16).to(Out_ptr.dtype.element_ty)
+
+            out_ptrs = Out_ptr + ((b * T + offs_t[:, None]) * S + s) * (H * 64) + h * 64 + offs_d[None, :]
+            tl.store(out_ptrs, o, mask=mask_t[:, None])
+            lse_ptrs = LSE_ptr + ((b * S + s) * H + h) * T + offs_t
+            tl.store(lse_ptrs, lse, mask=mask_t)
+
+
+@triton.jit
+def _mouse_attn_bwd_opt_kernel(
+    QKV_ptr, Cos_ptr, Sin_ptr, Out_ptr, LSE_ptr, DO_ptr,
+    DQKV_ptr,
+    T: tl.constexpr, S: tl.constexpr, H: tl.constexpr,
+    NFPB: tl.constexpr,
+    EPS: tl.constexpr,
+    T_PAD: tl.constexpr,
+    GROUP_S: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    h = pid % H
+    rem = pid // H
+    n_groups = tl.cdiv(S, GROUP_S)
+    g = rem % n_groups
+    b = rem // n_groups
+
+    offs_t = tl.arange(0, T_PAD)
+    mask_t = offs_t < T
+    offs_d = tl.arange(0, 64)
+    offs_half = tl.arange(0, 32)
+
+    cos_h = tl.load(Cos_ptr + offs_t[:, None] * 64 + (offs_half[None, :] * 2), mask=mask_t[:, None], other=1.0).to(tl.float32)
+    sin_h = tl.load(Sin_ptr + offs_t[:, None] * 64 + (offs_half[None, :] * 2), mask=mask_t[:, None], other=0.0).to(tl.float32)
+
+    q_blk = offs_t[:, None] // NFPB
+    k_blk = offs_t[None, :] // NFPB
+    valid = (offs_t[:, None] < T) & (offs_t[None, :] < T) & (k_blk <= q_blk)
+
+    stride_b = T * S * 3 * H * 64
+    stride_t = S * 3 * H * 64
+    stride_s = 3 * H * 64
+    stride_k = H * 64
+
+    s_start = g * GROUP_S
+    for gi in range(GROUP_S):
+        s = s_start + gi
+        if s < S:
+            base_qkv = b * stride_b + offs_t[:, None] * stride_t + s * stride_s + h * 64 + offs_d[None, :]
+            q_raw = tl.load(QKV_ptr + base_qkv + 0 * stride_k, mask=mask_t[:, None], other=0.0).to(tl.float32)
+            k_raw = tl.load(QKV_ptr + base_qkv + 1 * stride_k, mask=mask_t[:, None], other=0.0).to(tl.float32)
+            v_bf16 = tl.load(QKV_ptr + base_qkv + 2 * stride_k, mask=mask_t[:, None], other=0.0)
+
+            out_off = ((b * T + offs_t[:, None]) * S + s) * (H * 64) + h * 64 + offs_d[None, :]
+            o_bf16 = tl.load(Out_ptr + out_off, mask=mask_t[:, None], other=0.0)
+            do_bf16 = tl.load(DO_ptr + out_off, mask=mask_t[:, None], other=0.0)
+            lse = tl.load(LSE_ptr + ((b * S + s) * H + h) * T + offs_t, mask=mask_t, other=0.0)
+
+            rstd_q = tl.rsqrt(tl.sum(q_raw * q_raw, axis=1, keep_dims=True) * (1.0 / 64.0) + EPS)
+            rstd_k = tl.rsqrt(tl.sum(k_raw * k_raw, axis=1, keep_dims=True) * (1.0 / 64.0) + EPS)
+            q_norm = (q_raw * rstd_q).to(Out_ptr.dtype.element_ty).to(tl.float32)
+            k_norm = (k_raw * rstd_k).to(Out_ptr.dtype.element_ty).to(tl.float32)
+
+            q_r = _apply_rope_64(q_norm, cos_h, sin_h, T_PAD).to(Out_ptr.dtype.element_ty)
+            k_r = _apply_rope_64(k_norm, cos_h, sin_h, T_PAD).to(Out_ptr.dtype.element_ty)
+
+            qk = tl.dot(q_r, tl.trans(k_r)) * 0.125
+            p = tl.where(valid, tl.exp(qk - lse[:, None]), 0.0)
+
+            dv = tl.dot(tl.trans(p.to(Out_ptr.dtype.element_ty)), do_bf16)
+            dp = tl.dot(do_bf16, tl.trans(v_bf16))
+            delta = tl.sum(do_bf16.to(tl.float32) * o_bf16.to(tl.float32), axis=1)
+            ds = tl.where(valid, p * (dp - delta[:, None]) * 0.125, 0.0).to(Out_ptr.dtype.element_ty)
+
+            dq_r = tl.dot(ds, k_r)
+            dk_r = tl.dot(tl.trans(ds), q_r)
+
+            dq_n = _apply_rope_inv_64(dq_r, cos_h, sin_h, T_PAD)
+            dk_n = _apply_rope_inv_64(dk_r, cos_h, sin_h, T_PAD)
+
+            dot_q = tl.sum(dq_n * q_raw, axis=1, keep_dims=True) * (1.0 / 64.0)
+            dq_raw = rstd_q * (dq_n - q_raw * (rstd_q * rstd_q) * dot_q)
+
+            dot_k = tl.sum(dk_n * k_raw, axis=1, keep_dims=True) * (1.0 / 64.0)
+            dk_raw = rstd_k * (dk_n - k_raw * (rstd_k * rstd_k) * dot_k)
+
+            tl.store(DQKV_ptr + base_qkv + 0 * stride_k, dq_raw.to(DQKV_ptr.dtype.element_ty), mask=mask_t[:, None])
+            tl.store(DQKV_ptr + base_qkv + 1 * stride_k, dk_raw.to(DQKV_ptr.dtype.element_ty), mask=mask_t[:, None])
+            tl.store(DQKV_ptr + base_qkv + 2 * stride_k, dv.to(DQKV_ptr.dtype.element_ty), mask=mask_t[:, None])
+
+
 class _FusedMouseTemporalAttnFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, mouse_qkv, cos, sin, nfpb: int, eps: float):
@@ -332,11 +483,19 @@ class _FusedMouseTemporalAttnFn(torch.autograd.Function):
         T_PAD = 32 if T > 16 else 16
         out = torch.empty((B_eff, T, S, H, D), device=mouse_qkv.device, dtype=mouse_qkv.dtype)
         lse = torch.empty((B_eff, S, H, T), device=mouse_qkv.device, dtype=torch.float32)
-        grid = (B_eff * S, H)
-        _mouse_attn_fwd_kernel[grid](
-            mouse_qkv, cos, sin, out, lse,
-            T=T, S=S, H=H, NFPB=nfpb, EPS=eps, T_PAD=T_PAD, num_warps=2,
-        )
+        if os.environ.get("FORGEWM_OPT_KERNEL_TUNING", "0") == "1":
+            GROUP_S = 8
+            grid = (B_eff * triton.cdiv(S, GROUP_S) * H,)
+            _mouse_attn_fwd_opt_kernel[grid](
+                mouse_qkv, cos, sin, out, lse,
+                T=T, S=S, H=H, NFPB=nfpb, EPS=eps, T_PAD=T_PAD, GROUP_S=GROUP_S, num_warps=2,
+            )
+        else:
+            grid = (B_eff * S, H)
+            _mouse_attn_fwd_kernel[grid](
+                mouse_qkv, cos, sin, out, lse,
+                T=T, S=S, H=H, NFPB=nfpb, EPS=eps, T_PAD=T_PAD, num_warps=2,
+            )
         ctx.save_for_backward(mouse_qkv, cos, sin, out, lse)
         ctx.nfpb = nfpb
         ctx.eps = eps
@@ -349,11 +508,19 @@ class _FusedMouseTemporalAttnFn(torch.autograd.Function):
         do = do.contiguous()
         B_eff, T, S, _, H, D = mouse_qkv.shape
         dqkv = torch.empty_like(mouse_qkv)
-        grid = (B_eff * S, H)
-        _mouse_attn_bwd_kernel[grid](
-            mouse_qkv, cos, sin, out, lse, do, dqkv,
-            T=T, S=S, H=H, NFPB=ctx.nfpb, EPS=ctx.eps, T_PAD=ctx.T_PAD, num_warps=2,
-        )
+        if os.environ.get("FORGEWM_OPT_KERNEL_TUNING", "0") == "1":
+            GROUP_S = 8
+            grid = (B_eff * triton.cdiv(S, GROUP_S) * H,)
+            _mouse_attn_bwd_opt_kernel[grid](
+                mouse_qkv, cos, sin, out, lse, do, dqkv,
+                T=T, S=S, H=H, NFPB=ctx.nfpb, EPS=ctx.eps, T_PAD=ctx.T_PAD, GROUP_S=GROUP_S, num_warps=2,
+            )
+        else:
+            grid = (B_eff * S, H)
+            _mouse_attn_bwd_kernel[grid](
+                mouse_qkv, cos, sin, out, lse, do, dqkv,
+                T=T, S=S, H=H, NFPB=ctx.nfpb, EPS=ctx.eps, T_PAD=ctx.T_PAD, num_warps=2,
+            )
         return dqkv, None, None, None, None
 
 
@@ -491,6 +658,149 @@ def _kbd_attn_bwd_kernel(
     tl.store(DV_part_ptr + part_off, dv_acc, mask=mask_t[:, None])
 
 
+@triton.jit
+def _kbd_attn_fwd_bs3_kernel(
+    Q_ptr, K_ptr, V_ptr, Cos_ptr, Sin_ptr, Out_ptr, LSE_ptr,
+    B_orig: tl.constexpr, T: tl.constexpr, S: tl.constexpr, H: tl.constexpr,
+    NFPB: tl.constexpr, EPS: tl.constexpr,
+    GROUP_S: tl.constexpr,
+):
+    # Packs 3 spatial positions x T(<=21) frames into 64-row WGMMA-friendly tiles, sharing K/V in regs
+    pid = tl.program_id(0)
+    h = pid % H
+    rem = pid // H
+    n_groups = tl.cdiv(S, 3 * GROUP_S)
+    g_idx = rem % n_groups
+    b_eff = rem // n_groups
+    b_orig = b_eff % B_orig
+
+    offs_k = tl.arange(0, 32)
+    mask_k = offs_k < T
+    offs_d = tl.arange(0, 64)
+    offs_half = tl.arange(0, 32)
+
+    kv_off = (b_orig * T + offs_k[:, None]) * (H * 64) + h * 64 + offs_d[None, :]
+    k_r = tl.load(K_ptr + kv_off, mask=mask_k[:, None], other=0.0)
+    v_bf16 = tl.load(V_ptr + kv_off, mask=mask_k[:, None], other=0.0)
+    k_r_T = tl.trans(k_r)
+
+    offs_m = tl.arange(0, 64)
+    m_valid = offs_m < (3 * T)
+    m_s_loc = offs_m // T
+    m_t = offs_m % T
+
+    cos_h = tl.load(Cos_ptr + m_t[:, None] * 64 + (offs_half[None, :] * 2), mask=m_valid[:, None], other=1.0).to(tl.float32)
+    sin_h = tl.load(Sin_ptr + m_t[:, None] * 64 + (offs_half[None, :] * 2), mask=m_valid[:, None], other=0.0).to(tl.float32)
+
+    q_blk = m_t[:, None] // NFPB
+    k_blk = offs_k[None, :] // NFPB
+    base_valid = m_valid[:, None] & (offs_k[None, :] < T) & (k_blk <= q_blk)
+
+    s_base_start = g_idx * (3 * GROUP_S)
+    for gi in range(GROUP_S):
+        s_base = s_base_start + gi * 3
+        if s_base < S:
+            s_idx = s_base + m_s_loc
+            row_mask = m_valid & (s_idx < S)
+            q_off = ((b_eff * T + m_t[:, None]) * S + s_idx[:, None]) * (H * 64) + h * 64 + offs_d[None, :]
+            q_raw = tl.load(Q_ptr + q_off, mask=row_mask[:, None], other=0.0).to(tl.float32)
+            rstd_q = tl.rsqrt(tl.sum(q_raw * q_raw, axis=1, keep_dims=True) * (1.0 / 64.0) + EPS)
+            q_norm = (q_raw * rstd_q).to(Out_ptr.dtype.element_ty).to(tl.float32)
+            q_r = _apply_rope_64(q_norm, cos_h, sin_h, 64).to(Out_ptr.dtype.element_ty)
+
+            qk = tl.dot(q_r, k_r_T) * 0.125
+            valid = base_valid & (s_idx[:, None] < S)
+            qk_m = tl.where(valid, qk, -1e9)
+            mx = tl.max(qk_m, axis=1)
+            p = tl.where(valid, tl.exp(qk_m - mx[:, None]), 0.0)
+            denom = tl.sum(p, axis=1)
+            lse_val = mx + tl.log(tl.where(row_mask, denom, 1.0))
+            p = p / tl.where(row_mask, denom, 1.0)[:, None]
+            o = tl.dot(p.to(Out_ptr.dtype.element_ty), v_bf16).to(Out_ptr.dtype.element_ty)
+
+            tl.store(Out_ptr + q_off, o, mask=row_mask[:, None])
+            lse_off = ((b_eff * S + s_idx) * H + h) * T + m_t
+            tl.store(LSE_ptr + lse_off, lse_val, mask=row_mask)
+
+
+@triton.jit
+def _kbd_attn_bwd_bs3_kernel(
+    Q_ptr, K_ptr, V_ptr, Cos_ptr, Sin_ptr, Out_ptr, LSE_ptr, DO_ptr,
+    DQ_ptr, DK_part_ptr, DV_part_ptr,
+    B_orig: tl.constexpr, T: tl.constexpr, S: tl.constexpr, H: tl.constexpr,
+    N_CHUNKS: tl.constexpr, CHUNK_TILES: tl.constexpr,
+    NFPB: tl.constexpr, EPS: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    h = pid % H
+    rem = pid // H
+    c_idx = rem % N_CHUNKS
+    b_eff = rem // N_CHUNKS
+    b_orig = b_eff % B_orig
+
+    offs_k = tl.arange(0, 32)
+    mask_k = offs_k < T
+    offs_d = tl.arange(0, 64)
+    offs_half = tl.arange(0, 32)
+
+    kv_off = (b_orig * T + offs_k[:, None]) * (H * 64) + h * 64 + offs_d[None, :]
+    k_r = tl.load(K_ptr + kv_off, mask=mask_k[:, None], other=0.0)
+    v_bf16 = tl.load(V_ptr + kv_off, mask=mask_k[:, None], other=0.0)
+    k_r_T = tl.trans(k_r)
+    v_T = tl.trans(v_bf16)
+
+    offs_m = tl.arange(0, 64)
+    m_valid = offs_m < (3 * T)
+    m_s_loc = offs_m // T
+    m_t = offs_m % T
+
+    cos_h = tl.load(Cos_ptr + m_t[:, None] * 64 + (offs_half[None, :] * 2), mask=m_valid[:, None], other=1.0).to(tl.float32)
+    sin_h = tl.load(Sin_ptr + m_t[:, None] * 64 + (offs_half[None, :] * 2), mask=m_valid[:, None], other=0.0).to(tl.float32)
+
+    q_blk = m_t[:, None] // NFPB
+    k_blk = offs_k[None, :] // NFPB
+    base_valid = m_valid[:, None] & (offs_k[None, :] < T) & (k_blk <= q_blk)
+
+    dk_acc = tl.zeros((32, 64), dtype=tl.float32)
+    dv_acc = tl.zeros((32, 64), dtype=tl.float32)
+
+    s_start = c_idx * CHUNK_TILES * 3
+    for ti in range(CHUNK_TILES):
+        s_base = s_start + ti * 3
+        if s_base < S:
+            s_idx = s_base + m_s_loc
+            row_mask = m_valid & (s_idx < S)
+            q_off = ((b_eff * T + m_t[:, None]) * S + s_idx[:, None]) * (H * 64) + h * 64 + offs_d[None, :]
+            q_raw = tl.load(Q_ptr + q_off, mask=row_mask[:, None], other=0.0).to(tl.float32)
+            o_bf16 = tl.load(Out_ptr + q_off, mask=row_mask[:, None], other=0.0)
+            do_bf16 = tl.load(DO_ptr + q_off, mask=row_mask[:, None], other=0.0)
+            lse_v = tl.load(LSE_ptr + ((b_eff * S + s_idx) * H + h) * T + m_t, mask=row_mask, other=0.0)
+
+            rstd_q = tl.rsqrt(tl.sum(q_raw * q_raw, axis=1, keep_dims=True) * (1.0 / 64.0) + EPS)
+            q_norm = (q_raw * rstd_q).to(DQ_ptr.dtype.element_ty).to(tl.float32)
+            q_r = _apply_rope_64(q_norm, cos_h, sin_h, 64).to(DQ_ptr.dtype.element_ty)
+
+            qk = tl.dot(q_r, k_r_T) * 0.125
+            valid = base_valid & (s_idx[:, None] < S)
+            p = tl.where(valid, tl.exp(qk - lse_v[:, None]), 0.0)
+            dv_acc += tl.dot(tl.trans(p.to(DQ_ptr.dtype.element_ty)), do_bf16)
+
+            dp = tl.dot(do_bf16, v_T)
+            delta = tl.sum(do_bf16.to(tl.float32) * o_bf16.to(tl.float32), axis=1)
+            ds = tl.where(valid, p * (dp - delta[:, None]) * 0.125, 0.0).to(DQ_ptr.dtype.element_ty)
+
+            dk_acc += tl.dot(tl.trans(ds), q_r)
+            dq_r = tl.dot(ds, k_r)
+            dq_n = _apply_rope_inv_64(dq_r, cos_h, sin_h, 64)
+            dot_q = tl.sum(dq_n * q_raw, axis=1, keep_dims=True) * (1.0 / 64.0)
+            dq_raw = rstd_q * (dq_n - q_raw * (rstd_q * rstd_q) * dot_q)
+            tl.store(DQ_ptr + q_off, dq_raw.to(DQ_ptr.dtype.element_ty), mask=row_mask[:, None])
+
+    part_off = ((b_eff * N_CHUNKS + c_idx) * T + offs_k[:, None]) * (H * 64) + h * 64 + offs_d[None, :]
+    tl.store(DK_part_ptr + part_off, dk_acc, mask=mask_k[:, None])
+    tl.store(DV_part_ptr + part_off, dv_acc, mask=mask_k[:, None])
+
+
 class _FusedKbdTemporalAttnFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q_raw, k_rope, v, cos, sin, nfpb: int, eps: float):
@@ -503,11 +813,19 @@ class _FusedKbdTemporalAttnFn(torch.autograd.Function):
         T_PAD = 32 if T > 16 else 16
         out = torch.empty_like(q_raw)
         lse = torch.empty((B_eff, S, H, T), device=q_raw.device, dtype=torch.float32)
-        grid = (B_eff * S, H)
-        _kbd_attn_fwd_kernel[grid](
-            q_raw, k_rope, v, cos, sin, out, lse,
-            B_orig=B_orig, T=T, S=S, H=H, NFPB=nfpb, EPS=eps, T_PAD=T_PAD, num_warps=2,
-        )
+        if os.environ.get("FORGEWM_OPT_KERNEL_TUNING", "0") == "1" and T <= 21:
+            GROUP_S = 8
+            grid = (B_eff * triton.cdiv(S, 3 * GROUP_S) * H,)
+            _kbd_attn_fwd_bs3_kernel[grid](
+                q_raw, k_rope, v, cos, sin, out, lse,
+                B_orig=B_orig, T=T, S=S, H=H, NFPB=nfpb, EPS=eps, GROUP_S=GROUP_S, num_warps=2,
+            )
+        else:
+            grid = (B_eff * S, H)
+            _kbd_attn_fwd_kernel[grid](
+                q_raw, k_rope, v, cos, sin, out, lse,
+                B_orig=B_orig, T=T, S=S, H=H, NFPB=nfpb, EPS=eps, T_PAD=T_PAD, num_warps=2,
+            )
         ctx.save_for_backward(q_raw, k_rope, v, cos, sin, out, lse)
         ctx.nfpb = nfpb
         ctx.eps = eps
@@ -520,19 +838,33 @@ class _FusedKbdTemporalAttnFn(torch.autograd.Function):
         do = do.contiguous()
         B_eff, T, S, H, D = q_raw.shape
         B_orig = k_rope.shape[0]
-        N_CHUNKS = 16
-        CHUNK_S = (S + N_CHUNKS - 1) // N_CHUNKS
         dq = torch.empty_like(q_raw)
-        dk_part = torch.empty((B_eff, N_CHUNKS, T, H, D), device=q_raw.device, dtype=torch.float32)
-        dv_part = torch.empty((B_eff, N_CHUNKS, T, H, D), device=q_raw.device, dtype=torch.float32)
-        grid = (B_eff * N_CHUNKS, H)
-        _kbd_attn_bwd_kernel[grid](
-            q_raw, k_rope, v, cos, sin, out, lse, do,
-            dq, dk_part, dv_part,
-            B_orig=B_orig, T=T, S=S, H=H,
-            N_CHUNKS=N_CHUNKS, CHUNK_S=CHUNK_S,
-            NFPB=ctx.nfpb, EPS=ctx.eps, T_PAD=ctx.T_PAD, num_warps=2,
-        )
+        if os.environ.get("FORGEWM_OPT_KERNEL_TUNING", "0") == "1" and T <= 21:
+            CHUNK_TILES = 8
+            N_CHUNKS = triton.cdiv(triton.cdiv(S, 3), CHUNK_TILES)
+            dk_part = torch.empty((B_eff, N_CHUNKS, T, H, D), device=q_raw.device, dtype=torch.float32)
+            dv_part = torch.empty((B_eff, N_CHUNKS, T, H, D), device=q_raw.device, dtype=torch.float32)
+            grid = (B_eff * N_CHUNKS * H,)
+            _kbd_attn_bwd_bs3_kernel[grid](
+                q_raw, k_rope, v, cos, sin, out, lse, do,
+                dq, dk_part, dv_part,
+                B_orig=B_orig, T=T, S=S, H=H,
+                N_CHUNKS=N_CHUNKS, CHUNK_TILES=CHUNK_TILES,
+                NFPB=ctx.nfpb, EPS=ctx.eps, num_warps=4,
+            )
+        else:
+            N_CHUNKS = 16
+            CHUNK_S = (S + N_CHUNKS - 1) // N_CHUNKS
+            dk_part = torch.empty((B_eff, N_CHUNKS, T, H, D), device=q_raw.device, dtype=torch.float32)
+            dv_part = torch.empty((B_eff, N_CHUNKS, T, H, D), device=q_raw.device, dtype=torch.float32)
+            grid = (B_eff * N_CHUNKS, H)
+            _kbd_attn_bwd_kernel[grid](
+                q_raw, k_rope, v, cos, sin, out, lse, do,
+                dq, dk_part, dv_part,
+                B_orig=B_orig, T=T, S=S, H=H,
+                N_CHUNKS=N_CHUNKS, CHUNK_S=CHUNK_S,
+                NFPB=ctx.nfpb, EPS=ctx.eps, T_PAD=ctx.T_PAD, num_warps=2,
+            )
         # Deterministic sum over chunks and clean/noisy replications
         reps = B_eff // B_orig
         dk = dk_part.view(reps, B_orig, N_CHUNKS, T, H, D).sum(dim=(0, 2)).to(k_rope.dtype)
@@ -604,7 +936,13 @@ def action_module_forward_opt(
         h_mouse = F.linear(group_mouse_base, w0[:, C_img:].contiguous(), None)  # [B_orig, T, 1024]
         h_gelu = _BcastAddGeluTanhFn.apply(h_img, h_mouse)
         # mouse_mlp[2]: Linear(1024 -> 1024), mouse_mlp[3]: LayerNorm(1024)
-        h_mlp = action_mod.mouse_mlp[3](action_mod.mouse_mlp[2](h_gelu))
+        h_lin2 = action_mod.mouse_mlp[2](h_gelu)
+        if os.environ.get("FORGEWM_OPT_KERNEL_TUNING", "0") == "1" and h_lin2.is_cuda:
+            from wan.modules.dit_fused import fused_layernorm_affine
+            ln_m = action_mod.mouse_mlp[3]
+            h_mlp = fused_layernorm_affine(h_lin2, ln_m.weight, ln_m.bias, ln_m.eps)
+        else:
+            h_mlp = action_mod.mouse_mlp[3](h_lin2)
         mouse_qkv = action_mod.t_qkv(h_mlp).view(B_eff, T, S, 3, H, D)
 
         attn_m = _FusedMouseTemporalAttnFn.apply(
