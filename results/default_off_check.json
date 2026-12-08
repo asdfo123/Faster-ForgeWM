@@ -1,0 +1,57 @@
+{
+  "task": "ForgeWM Stage-1 Causal Teacher-Forcing (a922c6b, configs/stage1_teacher_forcing.yaml, 2xH20)",
+  "final": false,
+  "quick": false,
+  "n1_only": false,
+  "skip_timing": true,
+  "evaluator_sha256": "e844d01dedecaeaeff47039ec279bf57465e529eaa827fed40d8f6e160b010b4",
+  "source_digest": "6d3303c44e6d1d0b2358caf583f9732735a220b130c0017b848fc5270ccd45e0",
+  "candidate_environment": {},
+  "started": "2026-12-08T08:02:56",
+  "status": "PASS",
+  "gate0": {
+    "ok": true,
+    "problems": []
+  },
+  "correctness": {
+    "gate2": {
+      "status": "PASS",
+      "measured_tier": "N0",
+      "report": "runs/r09/check_default_off/numerics/compare.json",
+      "errors": 0,
+      "exact_failures": [],
+      "dtype_changes": [],
+      "bitwise": true,
+      "summary": {
+        "thresholds_sha256": "91bfd71fb97a284b9edea61dda4ba8240679efd6bb24b507a30d74a3de7a393c",
+        "errors": 0,
+        "exact_failures": 0,
+        "violations": 0,
+        "arbitration": 0,
+        "unresolved": 0,
+        "excluded": 0,
+        "dtype_changes": 0,
+        "precision_mode_changes": 0,
+        "checked": 17084,
+        "bitwise_identical": 17084,
+        "closest": 0,
+        "traced_only_cases": 0,
+        "bitwise_trusted": true
+      }
+    }
+  },
+  "tier": "N0",
+  "inputs_after": {
+    "when": "after",
+    "ok": true,
+    "mismatches": {},
+    "checked": 46,
+    "seconds": 0.1
+  },
+  "cost": {
+    "gpu_hours": 0.151,
+    "gpu_runs": 1,
+    "method": "GPU lock hold time x 2 cards (startup, warmup and failed runs included)"
+  },
+  "finished": "2026-12-08T08:07:34"
+}

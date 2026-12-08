@@ -1,0 +1,12 @@
+{
+  "case": {"steps": 30, "phase": "train"},
+  "endpoints": [
+    {"name": "param_disp_step0", "loss": "param_disp_l2", "steps": [0, 1]},
+    {"name": "generator_loss", "loss": "generator_loss", "steps": [15, 30]},
+    {"name": "generator_grad_norm", "loss": "generator_grad_norm", "steps": [15, 30]},
+    {"name": "x0_mse", "loss": "x0_mse", "steps": [15, 30]},
+    {"name": "x0_mse_frame0", "loss": "x0_mse_frame0", "steps": [15, 30]},
+    {"name": "x0_mse_frame_last", "loss": "x0_mse_frame_last", "steps": [15, 30]},
+    {"name": "param_disp_l2", "loss": "param_disp_l2", "steps": [15, 30]}
+  ]
+}
