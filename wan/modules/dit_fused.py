@@ -6,7 +6,7 @@ Eliminates:
   - Separate WanLayerNorm + unflatten + scale/shift + flatten (fused AdaLN)
   - Separate unflatten + gate mul + residual add (fused GatedResidual, zero-copy dx=do)
 
-All backward reductions use fixed-chunk deterministic parallel reductions (ZERO atomics -> 100% bitwise deterministic).
+All backward reductions use fixed-chunk parallel reductions (zero atomics; note that full end-to-end training runs may still vary slightly across deterministic reruns).
 """
 import os
 import torch
@@ -318,7 +318,7 @@ def _adaln_bwd_kernel(
     S_f: tl.constexpr, C: tl.constexpr,
     N_SUB: tl.constexpr, BLOCK_C: tl.constexpr,
 ):
-    # Grid: (B * F, N_SUB) — zero atomics, 100% deterministic
+    # Grid: (B * F, N_SUB) — zero atomics, fixed-order reduction
     bf_idx = tl.program_id(0)
     sub = tl.program_id(1)
     s_per_sub = tl.cdiv(S_f, N_SUB)

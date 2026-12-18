@@ -9,7 +9,7 @@ Eliminates:
   - Broadcast add + GELU(tanh) intermediate buffer via fused Triton kernel
   - All 120 ActionModule flex_attention calls (T=21 padded to 32), 880x keyboard KV
     materialization, QK-RMSNorm, RoPE, and head/spatial transposes via fused Triton
-    mouse & keyboard temporal attention kernels (zero atomics -> 100% deterministic).
+    mouse & keyboard temporal attention kernels (zero atomics, fixed-order reductions).
 """
 import math
 import os
@@ -156,7 +156,7 @@ class _BcastAddGeluTanhFn(torch.autograd.Function):
 # ---------------------------------------------------------------------------
 # qkv: [B_eff, T, S, 3, H, D] contiguous (T <= 32, D == 64, H == 16)
 # out: [B_eff, T, S, H, D] contiguous
-# Zero transposes, zero padding allocations, zero atomics (100% deterministic).
+# Zero transposes, zero padding allocations, zero atomics (fixed-order reductions).
 
 @triton.jit
 def _apply_rope_64(x_fp32, cos_half, sin_half, T_PAD: tl.constexpr):
@@ -253,7 +253,7 @@ def _mouse_attn_bwd_kernel(
     EPS: tl.constexpr,
     T_PAD: tl.constexpr,
 ):
-    # Grid: (B_eff * S, H) — zero atomics, 100% deterministic
+    # Grid: (B_eff * S, H) — zero atomics, fixed-order reduction
     pid_bs = tl.program_id(0)
     h = tl.program_id(1)
     s = pid_bs % S
@@ -531,7 +531,7 @@ class _FusedMouseTemporalAttnFn(torch.autograd.Function):
 # k_rope: [B_orig, T, H, 64] contiguous (already RMSNorm'd + RoPE'd)
 # v:      [B_orig, T, H, 64] contiguous
 # out:    [B_eff, T, S, H, 64] contiguous
-# Backward chunks S into N_CHUNKS=16 per (b_eff, h) -> ZERO atomics, 100% deterministic!
+# Backward chunks S into N_CHUNKS=16 per (b_eff, h) — zero atomics, fixed-order reduction.
 
 @triton.jit
 def _kbd_attn_fwd_kernel(

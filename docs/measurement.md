@@ -63,7 +63,7 @@ Recorded in [`results/final_official/check.json`](../results/final_official/chec
 
 ### Gate 2 & Default-Off Verification
 
-- **Optimized switches enabled**: `checked = 17,084`, `bitwise_identical = 6,422`, `errors = 0`, `exact_failures = 0`, `dtype_changes = 0`, `precision_mode_changes = 0`.
+- **Optimized switches enabled**: `status = INCORRECT` (`checked = 17,084`, `bitwise_identical = 6,422`, `violations = 10,662` over threshold, `errors = 0`, `exact_failures = 0`, `dtype_changes = 0`, `precision_mode_changes = 0`), so correctness is adjudicated by Gate 3 (**Tier N1**).
 - **Default-off (`FORGEWM_OPT_*` unset, [`results/default_off_check.json`](../results/default_off_check.json))**: **`PASS (Tier N0)`**, **`17,084 / 17,084` tensors bitwise identical** (`0` violations).
 
 ### Gate 3: 30-Step Paired Trajectory (`results/final_official/trajectory/traj_report.json`)

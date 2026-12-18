@@ -148,7 +148,7 @@
   - Enabled `FORGEWM_OPT_FUSED_ADAMW=1` (`AdamW(fused=True)`).
   - Reduced checkpointing to `FORGEWM_OPT_GRAD_CKPT_BLOCKS=0` (**ZERO whole-block ckpt**), `FORGEWM_OPT_GRAD_CKPT_FFN_BLOCKS=24`, `FORGEWM_OPT_GRAD_CKPT_ACTION_BLOCKS=30`.
 - **Standalone verification**:
-  - All 4 fused kernels match reference (`~2.5e-3` rel L2) and are 100% bitwise deterministic under `det=True`.
+  - All 4 fused kernels match reference (`~2.5e-3` rel L2) and use atomic-free fixed-order reductions under `det=True` (note: full end-to-end candidate runs can still vary slightly across identical deterministic reruns).
   - 1-block fwd+bwd: `181.97 ms -> 164.04 ms/blk` (`-538 ms` across 30 blocks).
   - 1-block saved activations dropped to: `ffn+action_ckpt` `1.594 GiB` (was `2.618`), `ffn_ckpt` `2.625 GiB` (was `4.305`), `none` `3.965 GiB` (was `5.783`).
 - **Screening (`runs/r06/time` + `runs/r06/check_quick`)**:

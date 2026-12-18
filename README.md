@@ -5,8 +5,13 @@ Accelerated **ForgeWM Stage-1 Causal Teacher-Forcing** training (`Wan2.1-1.3B` I
 - **Upstream baseline**: [`asdfo123/ForgeWM`](https://github.com/asdfo123/ForgeWM) @ [`a922c6b`](https://github.com/asdfo123/ForgeWM/commit/a922c6b42d2e1dcfdc367a27a07c0148cb8ed6d8) (`configs/stage1_teacher_forcing.yaml`)
 - **Judged candidate commit**: `3e6f6e8794c6033b8cfc12b48d1767a2f896ab9a`
 - **Official A-B-A speedup (2× NVIDIA H20, 96 GB)**: **`2.01×`** (`10.3734 → 5.1625 s/iter`, exact **`2.0094×`**, `ref_a = 10.3439 s`, `ref_b = 10.4029 s`, spread `0.57%`)
-- **4× NVIDIA H20 E2E validation (40 steps + checkpoint save/reload)**: **`2.05×`** steady-state step time (`10.458 → 5.100 s/iter`), **`1.61×`** total wall-clock (`672.3 → 418.3 s`), loss curve Pearson `r = 0.999884`, `1,399/1,399` parameter tensors strictly reloaded (`rel L2 = 0.259%`)
-- **Correctness**: **PASS (`Tier N1`)** on all 4 frozen gates — Gate 0 AST/config intact, Gate 2 `0` exact failures / `0` dtype changes (`17,084` tensors checked), Gate 3 30-step paired deterministic trajectory `verdict = equivalent` with all 7 endpoints within `0.62σ` (`0.06σ–0.62σ` vs `±3.0σ` bound). With all `FORGEWM_OPT_*` switches unset, the candidate is **100% bitwise identical (`Tier N0`, `17,084/17,084`)** to upstream.
+- **4× NVIDIA H20 E2E validation (40 steps + checkpoint save/reload)**: **`2.05×`** steady-state step time (`10.458 → 5.100 s/iter`), **`1.61×`** total wall-clock (`672.3 → 418.3 s`), loss curve Pearson `r = 0.999884`, `1,399/1,399` parameter tensors strictly reloaded (`rel L2 = 0.259%`, global update cosine = `0.6766`)
+- **Correctness**: **PASS (`Tier N1`)** on the frozen 4-gate judge — Gate 0 AST/config intact; **Gate 2 reported `INCORRECT` (`10,662 / 17,084` tensors over threshold, `6,422` bitwise identical, `0` errors, `0` exact failures, `0` dtype changes)**, so acceptance passes via **Gate 3 (`Tier N1`)**: 30-step paired trajectory `verdict = equivalent` with all 7 endpoints within `0.62σ` (`0.06σ–0.62σ` vs `±3.0σ` bound). With all `FORGEWM_OPT_*` switches unset, the recorded Gate 2 run is **bitwise identical (`Tier N0`, `17,084/17,084`)** to upstream.
+
+> **Important — Memory Trade-off & Determinism Caveats**
+> - **GPU VRAM (`>80 GB` required for shipped switches):** Disabling all gradient checkpointing (`GRAD_CKPT_BLOCKS=0`) raises peak reserved VRAM from `34.36 GiB` (reference) to **`~86–89 GiB`** (`86.32 GiB` on 2× H20; `~89 GiB` in independent 2× L20X verification). **This configuration will not fit on 80 GB GPUs** (e.g., A100/H100 80 GB) without re-enabling gradient checkpointing (e.g., raising `FORGEWM_OPT_GRAD_CKPT_*`) or offloading more blocks.
+> - **Host RAM (pinned):** Async CPU activation offload (`FORGEWM_OPT_CPU_ACT_OFFLOAD_BLOCKS=24`, `CAP_MB=2000`) uses up to **`~47 GiB` of pinned host RAM per rank** (e.g., up to `~94 GiB` on 2 GPUs, `~188 GiB` on 4 GPUs).
+> - **Numerical equivalence & determinism:** Because Gate 2 is `INCORRECT` (`10,662` tensors over threshold from TF32/BF16 reduction-order differences in FA3 and fused kernels), correctness is established statistically at **Tier N1** (Gate 3), not bitwise identity. Individual fused Triton kernels avoid atomics, but **full candidate runs are not strictly deterministic** and can vary slightly across identical deterministic reruns (in independent 2× L20X 20-step checks by reviewers, `cand vs ref` update cosine `0.809 / 0.822` fell within the `ref vs ref` `0.747 / 0.832` and `cand vs cand` `0.823 / 0.798` noise floor).
 
 ---
 
@@ -16,9 +21,12 @@ Accelerated **ForgeWM Stage-1 Causal Teacher-Forcing** training (`Wan2.1-1.3B` I
 |---|---:|---:|---:|
 | Steady-state step time (2× H20, official A-B-A) | `10.3734 s/iter` | **`5.1625 s/iter`** | **`2.0094×`** (`-50.2%`) |
 | Startup to first timed iteration (2× H20) | `231.5 s` (avg) | **`86.2 s`** | **`2.69×` faster** |
-| Peak GPU memory alloc / reserved (2× H20) | `25.35 / 34.36 GiB` | `74.17 / 86.32 GiB` | Fits 96 GB H20 (`~8.7 GiB` headroom) |
+| Peak GPU memory alloc / reserved (2× H20) | `25.35 / 34.36 GiB` | **`74.17 / 86.32 GiB`** (`~89 GiB` on L20X) | **`>80 GB` GPU required** (won't fit 80 GB GPUs) |
+| Pinned host RAM for CPU offload (per rank) | `0 GiB` | **Up to `~47 GiB`** | `24 × 2000 MB` offload cap (`CPU_ACT_OFFLOAD=1`) |
 | Steady-state step time (4× H20 E2E, 40 steps) | `10.458 s/iter` | **`5.100 s/iter`** | **`2.0507×`** (`-51.2%`) |
 | Total 40-step wall-clock incl. 2× ckpt save (4× H20) | `672.3 s` | **`418.3 s`** | **`1.6073×`** (`-37.8%`) |
+| Step-40 checkpoint parity (4× H20 E2E, `1,399` tensors) | Reference | `rel L2 = 0.259%`, `update cos = 0.6766` | Strict reload PASS (`0` NaN/Inf) |
+| Gate 2 (2-step tensor comparison, `17,084` tensors) | Reference | `6,422` bitwise / `10,662` over threshold | `INCORRECT` (`0` exact/dtype fails → Gate 3) |
 | Frozen Gate 3 trajectory (30 steps, 7 endpoints) | Reference (`±3.0σ`) | **`0.06σ – 0.62σ`** | **PASS (`N1`, `equivalent`)** |
 | Default-off parity (`FORGEWM_OPT_*` unset) | Reference | **`17,084 / 17,084`** | **PASS (`N0`, bitwise)** |
 
@@ -102,19 +110,44 @@ torchrun --nproc-per-node=4 train.py \
 
 ### 3. Run the Frozen 4-Gate Judge
 
-To reproduce the 2-GPU frozen judge check (requires `targets/forgewm/reference` checked out at upstream `a922c6b42d2e1dcfdc367a27a07c0148cb8ed6d8` and the binary reference `.pt` records generated once via `numerics record`):
+> **Why `bench/bench.json` is kept byte-frozen:** `bench/bench.json` is hashed into [`judge.sha256`](judge.sha256) and `evaluator_sha256` (and `bench/bench.py` hashes every `.py`/`.json`/`.yaml` file inside `bench/` outside `ref/`). To preserve automated `verify_case.py` `8/8 PASS` verification against the submitted evidence, `bench/bench.json` is left untouched and a portable template without machine-specific paths is provided at [`configs/bench.example.json`](configs/bench.example.json).
 
-```bash
-# Verify frozen judge manifest integrity (CPU only)
-sha256sum -c judge.sha256
+To reproduce the 2-GPU judge on another machine:
 
-# Run timing-only or full check on the judged commit
-CUDA_VISIBLE_DEVICES=0,1 python3 bench/bench.py time \
-  --tree . --out runs/repro_time --config configs/faster_forgewm_switches.json
+1. **Check out the frozen upstream reference** at `targets/forgewm/reference`:
+   ```bash
+   git clone https://github.com/asdfo123/ForgeWM targets/forgewm/reference
+   git -C targets/forgewm/reference checkout a922c6b42d2e1dcfdc367a27a07c0148cb8ed6d8
+   ```
+2. **Verify committed judge hashes (CPU only, before modifying local files):**
+   ```bash
+   sha256sum -c judge.sha256
+   ```
+3. **Create a local `bench/bench.json` from the portable template** (in a local working copy — `bench/bench.py` resolves `torchrun` as `Path(python).parent / "torchrun"`):
+   ```bash
+   cp configs/bench.example.json bench/bench.json
+   python3 -c 'import json, sys; p="bench/bench.json"; d=json.load(open(p)); d["python"]=sys.executable; json.dump(d, open(p,"w"), indent=2)'
+   ```
+4. **Re-freeze local input fingerprints (`freeze-inputs`):** Because [`task/formulation.json`](task/formulation.json) pins files larger than `400 MiB` by `size:mtime_ns`, another machine's copied weights/LMDB shards will differ in `mtime_ns` (and editing `bench/bench.json` changes `evaluator_sha256`). Run:
+   ```bash
+   python3 bench/bench.py freeze-inputs
+   ```
+   *(Note: this overwrites `task/formulation.json` and `judge.sha256` for your local rerun; do not commit those overwritten files over the original audit manifest. Also note that `bench/records/ref/` commits the frozen JSON manifests only; full Gate 2 reruns require generating the companion binary `.pt` sketch payloads once via `numerics record`.)*
+5. **Run timing, standard check, or final A-B-A check:**
+   ```bash
+   # Timing-only or standard check
+   CUDA_VISIBLE_DEVICES=0,1 python3 bench/bench.py time \
+     --tree . --out runs/repro_time --config configs/faster_forgewm_switches.json
 
-CUDA_VISIBLE_DEVICES=0,1 python3 bench/bench.py check \
-  --tree . --out runs/repro_check --config configs/faster_forgewm_switches.json
-```
+   CUDA_VISIBLE_DEVICES=0,1 python3 bench/bench.py check \
+     --tree . --out runs/repro_check --config configs/faster_forgewm_switches.json
+
+   # Final live A-B-A check (--final is intentionally refused unless task/final-evaluation exists)
+   touch task/final-evaluation
+   CUDA_VISIBLE_DEVICES=0,1 python3 bench/bench.py check --final \
+     --tree . --out runs/repro_final --config configs/faster_forgewm_switches.json
+   rm -f task/final-evaluation
+   ```
 
 ### 4. Automated Case Verification (CPU Only)
 
@@ -131,8 +164,9 @@ python3 scripts/verify_case.py \
 
 ## Repository Layout
 
-- `wan/modules/`, `trainer/`, `utils/`: Optimized ForgeWM source tree (judged commit `3e6f6e8794c6033b8cfc12b48d1767a2f896ab9a` is preserved verbatim in git history as parent of the documentation/evidence commit).
+- `wan/modules/`, `trainer/`, `utils/`: Optimized ForgeWM source tree (judged commit `3e6f6e8794c6033b8cfc12b48d1767a2f896ab9a` is preserved verbatim in git history; subsequent commits on `main` contain only evidence, documentation, and comment wording updates).
 - `configs/faster_forgewm_switches.json`: Exact switch configuration used for the official `check --final` and 4× H20 E2E runs.
+- `configs/bench.example.json`: Portable `bench.json` template (kept outside `bench/` so `evaluator_sha256` and `judge.sha256` remain unchanged).
 - `judge.sha256`, `numerics/`, `bench/`, `task/`: Frozen 4-gate judge, manifest, formulation hashes, timing reference, and leave-one-out calibration report.
 - `results/final_official/`: Official A-B-A `check.json`, Gate 3 trajectory recordings, and `traj_report.json`.
 - `results/calibration/`: Legitimate variant (`traj_var_fused_adam`) and control arm (`traj_ctrl_lr102`) trajectory recordings.
