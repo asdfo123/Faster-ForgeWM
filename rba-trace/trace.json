@@ -1,0 +1,152 @@
+{
+  "schema": "rba-trace@1",
+  "task": "forgewm-stage1-tf",
+  "exported_at_utc": "2026-12-21T05:07:44Z",
+  "engines": [
+    "agy"
+  ],
+  "models": [
+    "gemini-4-neon-xhigh"
+  ],
+  "final_verdict": {
+    "status": "PASS",
+    "final": true,
+    "speedup": 2.009375,
+    "reference_s_per_iter": null,
+    "candidate_s_per_iter": null,
+    "measured_tier": "N1",
+    "verdict": null,
+    "evaluator_sha256": "e844d01dedecaeaeff47039ec279bf57465e529eaa827fed40d8f6e160b010b4",
+    "source_digest": "6d3303c44e6d1d0b2358caf583f9732735a220b130c0017b848fc5270ccd45e0",
+    "peak_memory": null
+  },
+  "telemetry": {
+    "session_count": 0,
+    "llm_requests": 0,
+    "input_tokens": 0,
+    "cached_input_tokens": 0,
+    "output_tokens": 0,
+    "reasoning_tokens": 0,
+    "tool_calls_total": 0,
+    "tool_calls_by_name": {},
+    "first_timestamp": null,
+    "last_timestamp": null,
+    "elapsed_minutes": null,
+    "raw_kb": 0.0,
+    "compressed_kb": 0.0
+  },
+  "rounds": [
+    {
+      "index": 1,
+      "heading": "Environment & Locally Measured Hardware Peaks (2x NVIDIA H20, GPUs 2,3)",
+      "outcome": "failed_or_reverted",
+      "max_mentioned_speedup": 2.0
+    },
+    {
+      "index": 2,
+      "heading": "Round 0: Baseline Profile (`runs/r00/profile`)",
+      "outcome": "baseline",
+      "max_mentioned_speedup": 880.0
+    },
+    {
+      "index": 3,
+      "heading": "Round 1: Exact Causal VAE Zero-Padded Prefix Cache (`FORGEWM_OPT_VAE_PREFIX_CACHE=1`)",
+      "outcome": "pass",
+      "max_mentioned_speedup": 3.85
+    },
+    {
+      "index": 4,
+      "heading": "Round 2: Selective Action+FFN Gradient Checkpointing & Low-VRAM Streaming VAE Calibration",
+      "outcome": "failed_or_reverted",
+      "max_mentioned_speedup": 1.2413
+    },
+    {
+      "index": 5,
+      "heading": "Round 3: L0 Runtime Optimizations (`FORGEWM_OPT_L0_RUNTIME=1`)",
+      "outcome": "failed_or_reverted",
+      "max_mentioned_speedup": 1.2647
+    },
+    {
+      "index": 6,
+      "heading": "Round 4: SM90 FlashAttention-3 for Cross-Attention & Teacher-Forcing Self-Attention (`FORGEWM_OPT_FA3_CROSS_ATTN=1`, `FORGEWM_OPT_FA3_TF_SELF_ATTN=1`)",
+      "outcome": "pass",
+      "max_mentioned_speedup": 1.3551
+    },
+    {
+      "index": 7,
+      "heading": "Round 5: Batched ActionModule + Algebraic `mouse_mlp` Split + Fused Triton Mouse/Keyboard Attention (`FORGEWM_OPT_ACTION_OPT=1`)",
+      "outcome": "pass",
+      "max_mentioned_speedup": 880.0
+    },
+    {
+      "index": 8,
+      "heading": "Round 6: Fused Triton DiT Ops (`FORGEWM_OPT_FUSED_DIT_OPS=1`) + Fused AdamW + Zero Whole-Block Checkpointing",
+      "outcome": "failed_or_reverted",
+      "max_mentioned_speedup": 4.0
+    },
+    {
+      "index": 9,
+      "heading": "Post-Round-6 Profile (`runs/r06/profile/profile_prof.json`)",
+      "outcome": "iteration",
+      "max_mentioned_speedup": null
+    },
+    {
+      "index": 10,
+      "heading": "Round 7: Memory-Saving Fused FFN GELU+Linear (`FORGEWM_OPT_FUSED_FFN_GELU=1`) + Async Pinned CPU Activation Offload (`FORGEWM_OPT_CPU_ACT_OFFLOAD=1`) -> ZERO Gradient Checkpointing",
+      "outcome": "failed_or_reverted",
+      "max_mentioned_speedup": 1.9253
+    },
+    {
+      "index": 11,
+      "heading": "Round 8: Algebraic Per-Conv Frame-Exact `channels_last_3d` VAE Encode + 2D-Collapsed 1f Decode (`FORGEWM_OPT_VAE_FAST_CONV=1`)",
+      "outcome": "pass",
+      "max_mentioned_speedup": 24.0
+    },
+    {
+      "index": 12,
+      "heading": "Post-Round-8 Profile (`runs/r08/profile/profile_prof.json`)",
+      "outcome": "failed_or_reverted",
+      "max_mentioned_speedup": null
+    },
+    {
+      "index": 13,
+      "heading": "Round 9: Triton Kernel Utilization Sweep (`FORGEWM_OPT_KERNEL_TUNING=1`) + CPU Offload Tuning",
+      "outcome": "failed_or_reverted",
+      "max_mentioned_speedup": 2.0175
+    },
+    {
+      "index": 14,
+      "heading": "Default-Off Verification (`runs/r09/check_default_off/check.json`)",
+      "outcome": "pass",
+      "max_mentioned_speedup": null
+    },
+    {
+      "index": 15,
+      "heading": "Final Full 4-Gate Verification (`runs/r_final/check/check.json`)",
+      "outcome": "failed_or_reverted",
+      "max_mentioned_speedup": 4.5
+    },
+    {
+      "index": 16,
+      "heading": "Final Optimization Summary Table",
+      "outcome": "note",
+      "max_mentioned_speedup": 2.0175
+    }
+  ],
+  "sessions": [],
+  "artifacts": {
+    "work_log": "WORK_LOG.md",
+    "final_check": "../results/final_official/check.json",
+    "final_pointer": "FINAL.json",
+    "agent_turn_log": "agy_turn_1.txt",
+    "judge_manifest": "../judge.sha256"
+  },
+  "redaction_report": {
+    "counts": {
+      "path:workspace": 61,
+      "runner:host_label": 42
+    },
+    "residual_secret_hits": 0
+  },
+  "session_note": "2026-12-08 Stage-1 run predated export_case_trace.sh and its raw agy session JSONL is no longer retained on the host; full 9-round WORK_LOG.md, FINAL.json, and sanitized turn log are preserved here, while Faster-ForgeWM-DMD includes its full raw agy session JSONL"
+}

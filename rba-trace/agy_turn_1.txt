@@ -1,0 +1,134 @@
+I have read `GOAL.md`, all six optimization skills, the frozen judge (`bench/bench.py`, `bench/timing.py`, `bench/forgewm_adapter.py`), and the ForgeWM Stage-1 codebase (`trainer/diffusion.py`, `model/diffusion.py`, `wan/modules/causal_model.py`, `wan/modules/action_module.py`, `wan/modules/model.py`, `wan/modules/attention.py`, `wan/modules/vae.py`, `wan/modules/clip.py`, `utils/wan_wrapper.py`, `utils/distributed.py`).
+
+Round 0 baseline profiling (`bench/bench.py profile`) is currently running on GPU host (GPUs 2,3). I will wait for it to finish, inspect the hotspot breakdown, and log Round 0 in `WORK_LOG.md` before planning our first optimization round.
+I completed the Round 0 baseline profile and recorded the hotspot breakdown in [WORK_LOG.md](WORK_LOG.md).
+
+Key Round 0 findings (`10.4135 s/iter` frozen ref, `10.301 s` CUDA active, `25.35 GiB` allocated / `96 GiB` H20):
+- **VAE encode (81 frames)**: `1,566 ms` (`15.4%`) — exact layer-by-layer causal receptive-field analysis shows stages `conv1` through `down.10` become bitwise input-independent and time-constant from chunks 2..19.
+- **Full 30-block gradient checkpointing**: `~2.1 s` pure recomputation waste despite ~60+ GiB VRAM headroom.
+- **FlexAttention**: `3,077 ms` (`29.9%`) — main TF self-attention bwd is `61.6 ms/layer`, while SM90 FlashAttention-3 (`flash_attn_interface`) is available on H20 and microbenchmarks at `46.9 ms/layer` bwd (`det=False` and `det=True`) and `1.5x` faster on cross-attention (where `is_hopper_gpu()` missed `"NVIDIA H20"`).
+- **Elementwise/copies/FP64 RoPE/ActionModule**: `2,426 ms` (`23.6%`).
+
+For Round 1 (`FORGEWM_OPT_VAE_PREFIX_CACHE=1`), I implemented exact per-stage steady-state zero-frame prefix caching with live bitwise verification in [vae.py](targets/forgewm/candidate/wan/modules/vae.py), [wan_wrapper.py](targets/forgewm/candidate/utils/wan_wrapper.py), and [diffusion.py](targets/forgewm/candidate/trainer/diffusion.py). Waiting for the standalone bitwise verification and microbenchmark on GPU host to finish.
+Round 1 standalone verification passed: `encode_first_frame_zero_padded` is 100% bitwise identical (`max_diff = 0.0`) to reference `encode_to_latent` across all 5 test frames in both `det=False` and `det=True` modes, with zero CUDA RNG mutation, cutting 81-frame VAE encode from **1,564.3 ms to 406.4 ms (3.85×, -1,158 ms)**.
+
+I enabled `FORGEWM_OPT_VAE_PREFIX_CACHE=1` in [switches.json](runs/switches.json) and launched the full Round 1 `bench.py check` (Gate 0 structure + Gate 1 timing + Gate 2 bitwise N0) on GPU host. Waiting for it to complete before committing Round 1 and proceeding to Round 2.
+Round 1 (`FORGEWM_OPT_VAE_PREFIX_CACHE=1`) passed the full `bench.py check` as **N0** (17,084 / 17,084 tensors bitwise identical) at **9.2537 s/iter** (**1.1253× speedup**, -1.16s/step) and has been committed on `opt` (`d241ac7a`), with [FINAL.json](FINAL.json) and [WORK_LOG.md](WORK_LOG.md) updated.
+
+Noticing that Round 1's one-time VAE calibration briefly spiked peak VRAM to 39.84 GiB allocated / 64.21 GiB reserved, I converted `_build_zero_pad_prefix_plan` in [vae.py](targets/forgewm/candidate/wan/modules/vae.py) to low-VRAM streaming calibration and added selective gradient checkpointing controls (`FORGEWM_OPT_GRAD_CKPT_BLOCKS`, `FORGEWM_OPT_GRAD_CKPT_FFN_BLOCKS`, `FORGEWM_OPT_GRAD_CKPT_ACTION_BLOCKS`) in [causal_model.py](targets/forgewm/candidate/wan/modules/causal_model.py). Waiting for the GPU host VRAM probe to finish so we can choose the optimal Round 2 checkpointing budget.
+Measuring the exact per-submodule forward timings inside one `CausalWanAttentionBlock` on GPU host so we can pick the optimal Round 2 selective checkpointing configuration. Waiting for the probe to finish.
+The GPU host VRAM and per-submodule timing probes finished:
+- Streaming VAE calibration dropped calibration peak from +25 GiB to +4.22 GiB (+0.51 GiB persistent) while staying bitwise identical.
+- Per-block forward breakdown (`67.6 ms/blk × 30 = 2,028 ms`): `self_attn` (`30.56 ms`, 45%), `ffn` (`15.88 ms`, 24%), `action_model` (`15.79 ms`, 23%), `cross_attn` (`4.69 ms`, 7%), `norm1/adaLN1` (`0.68 ms`, 1%).
+- Saved activation memory per block: full save `5.78 GiB/blk`, `ffn_ckpt` `4.31 GiB/blk`, `action_ckpt` `4.06 GiB/blk`, `ffn+action_ckpt` `2.62 GiB/blk` (`13.7 ms saved/GiB`, highest efficiency).
+
+For Round 2, I added a combined Action+FFN checkpoint path in [causal_model.py](targets/forgewm/candidate/wan/modules/causal_model.py), updated [switches.json](runs/switches.json) to `FORGEWM_OPT_GRAD_CKPT_BLOCKS=6`, `FORGEWM_OPT_GRAD_CKPT_FFN_BLOCKS=24`, `FORGEWM_OPT_GRAD_CKPT_ACTION_BLOCKS=24`, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, and launched the full Round 2 `bench.py check` (N0) on GPU host. Waiting for it to complete.
+Round 2 passed the full `bench.py check` as **N0** (17,084 / 17,084 tensors bitwise identical) at **8.3894 s/iter** (**1.2413× speedup**, -2.02s/step total) with peak memory `79.13 GiB` allocated / `83.11 GiB` reserved, and has been committed on `opt` (`f15e6196`) with [FINAL.json](FINAL.json) and [WORK_LOG.md](WORK_LOG.md) updated.
+
+Inspecting Round 2's step log revealed two `+0.5s` forward stalls at steps 8 and 20 caused by automatic Python GC firing asynchronously across ranks (despite `trainer/diffusion.py` already running synchronized manual `gc.collect()` every `gc_interval`) and `torch.cuda.empty_cache()` at step 20. For Round 3 (`FORGEWM_OPT_L0_RUNTIME=1`), I implemented `gc.disable()`, skipped redundant step-20 `empty_cache()` and per-step host syncs/`.item()` when logging is disabled, enabled `DataLoader(pin_memory=True, persistent_workers=True)` + `non_blocking=True` H2D, enabled `FSDP(forward_prefetch=True)`, cached CLIP's target device, and tightened selective checkpointing to `4` whole + `26` Action+FFN blocks (`PYTORCH_ALLOC_CONF=expandable_segments:True`). Round 3 full `bench.py check` (N0) is running on GPU host; waiting for it to finish.
+Round 3 (`r03`) achieved **8.2337 s/iter (1.2647× speedup)** with window spread dropping from `0.92%` to `0.10%` (eliminating the GC and `empty_cache()` stalls), but Gate 2 hit CUDA OOM (`89.98 GiB` allocated) because `forgewm_adapter.py` keeps extra FP32 parameter snapshots (`~6 GiB`) on top of the `4`-whole-block checkpointing budget (`83.81 GiB` in timing).
+
+I reverted `FORGEWM_OPT_GRAD_CKPT_BLOCKS` back to the safe `6` (`6` whole + `26->24` Action+FFN, `~79 GiB` timing peak) in [switches.json](runs/switches.json) while keeping `FORGEWM_OPT_L0_RUNTIME=1`, and relaunched `bench.py check` (`runs/r03b/check`). Waiting for it to complete.
+Round 3b (`FORGEWM_OPT_L0_RUNTIME=1` with `6` whole + `24` Action+FFN checkpointing) passed the full `bench.py check` as **N0** (17,084 / 17,084 tensors bitwise identical) at **8.3001 s/iter** (**1.2546× speedup**, window spread `0.12%`, peak `79.21 GiB` alloc / `85.67 GiB` reserved), and has been committed on `opt` (`502ccd83`) with [FINAL.json](FINAL.json) and [WORK_LOG.md](WORK_LOG.md) updated.
+
+For Round 4 (attention backend optimization), I benchmarked FlashAttention-3 (`flash_attn_interface`), FlashAttention-2, and cuDNN 9 SDPA on H20 SM90: FA3 wins cleanly (`13.62 ms` vs `13.69 ms` cuDNN and `21.39 ms` FA2). I implemented:
+- `FORGEWM_OPT_FA3_CROSS_ATTN=1` in [attention.py](targets/forgewm/candidate/wan/modules/attention.py) (recognizing H20 SM90 capability 9 and calling dense `flash_attn_func` without varlen cu_seqlens H2D copies).
+- `FORGEWM_OPT_FA3_TF_SELF_ATTN=1` in [fa3_tf_attn.py](targets/forgewm/candidate/wan/modules/fa3_tf_attn.py) and [causal_model.py](targets/forgewm/candidate/wan/modules/causal_model.py) (exact block-causal + LSE-merged Teacher-Forcing attention using FA3 and fused zero-atomic Triton interleave/LSE-merge/de-interleave kernels; verified against FP32 dense reference at `~2.3e-3` rel L2 and microbenchmarked at `19.18 ms fwd + 45.61 ms bwd = 64.80 ms` vs `80+ ms` `flex_attention`).
+
+Round 4 `bench.py time` and `bench.py check --quick` are currently running on GPU host; waiting for them to complete.
+Round 4 (`FORGEWM_OPT_FA3_CROSS_ATTN=1`, `FORGEWM_OPT_FA3_TF_SELF_ATTN=1`) passed screening (`bench.py time` + `bench.py check --quick`):
+- **Timing**: **7.6845 s/iter** (**1.3551× speedup** vs frozen ref `10.4135s`, `-616 ms` over Round 3b, window spread `0.15%`), and startup dropped from `236s` to `78.2s`.
+- **Quick check**: **PASS (`tier=N1`)**, 0 exact failures, 0 dtype changes (`generator_loss` rel err `2.14e-5`, `param_disp_l2` rel err `1.31e-4`), committed on `opt` (`b922e2c3`) and logged in [WORK_LOG.md](WORK_LOG.md).
+
+For Round 5 (`FORGEWM_OPT_ACTION_OPT=1`), I implemented [action_fused.py](targets/forgewm/candidate/wan/modules/action_fused.py) and wired it into [causal_model.py](targets/forgewm/candidate/wan/modules/causal_model.py): batching clean & noisy into `B_eff=2`, computing keyboard projections once, replacing the 21-slice loops with `unfold`, algebraically splitting `mouse_mlp[0]` + fused broadcast-add-GELU(tanh) Triton kernel, and replacing all 120 ActionModule `flex_attention` calls + QK-norm + RoPE + transposes + 880× keyboard KV expansion with zero-atomic deterministic Triton mouse & keyboard temporal attention kernels. Waiting for the standalone verification and microbenchmark on GPU host to finish.
+The fused ActionModule verification passed every forward and parameter gradient check against the reference on the first run (`out` rel L2 `2.48e-3`, `dx` `3.36e-3`, all 13 parameter gradients `< 1.1e-2`, and `None` gradients preserved). Re-running the determinism (`CUBLAS_WORKSPACE_CONFIG=:4096:8`), speed, and saved-activation VRAM benchmark on GPU host now. Waiting for it to finish.
+Round 5 standalone verification passed with **100% bitwise reproducibility under `det=True`**, cutting ActionModule forward+backward from **39.27 ms to 22.06 ms/block (1.78×)** and shrinking saved activation memory from **1.581 GiB to 0.608 GiB/block (2.60×)**.
+
+I enabled `FORGEWM_OPT_ACTION_OPT=1` in [switches.json](runs/switches.json) and launched Round 5 `bench.py time` and `bench.py check --quick` on GPU host. Waiting for them to finish.
+Round 5 (`FORGEWM_OPT_ACTION_OPT=1`) passed screening (`bench.py time` + `bench.py check --quick`):
+- **Timing**: **6.8743 s/iter** (**1.5148× speedup** vs frozen ref `10.4135s`, `-810 ms` over Round 4, window spread `0.29%`, startup `69.1s`).
+- **Quick check**: **PASS (`tier=N1`)**, 0 exact failures, 0 dtype changes (`generator_loss` rel err `3.51e-4`, `param_disp_l2` rel err `6.51e-4`), committed on `opt` (`113d7bb`) and logged in [WORK_LOG.md](WORK_LOG.md).
+
+For Round 6 (`FORGEWM_OPT_FUSED_DIT_OPS=1`), I implemented [dit_fused.py](targets/forgewm/candidate/wan/modules/dit_fused.py) and wired it into [causal_model.py](targets/forgewm/candidate/wan/modules/causal_model.py) and [model.py](targets/forgewm/candidate/wan/modules/model.py): fused zero-atomic deterministic Triton kernels for `WanRMSNorm + 3D TF RoPE`, `WanRMSNorm` (cross-attn), `AdaLN`, and `GatedResidual`. All 4 kernels passed exactness (`~2.5e-3` rel L2) and 100% bitwise determinism under `det=True`. Waiting for the 1-block saved-activation VRAM and speed benchmark to finish on GPU host.
+The 1-block benchmark for Round 6 (`FORGEWM_OPT_FUSED_DIT_OPS=1`) showed massive gains in both speed and VRAM:
+- **1-block fwd+bwd**: **181.97 ms → 164.04 ms/blk** (**-538 ms** across 30 blocks!).
+- **1-block saved activations**: `ffn+action_ckpt` dropped from `2.618 GiB` to **`1.594 GiB/blk`** (`47.8 GiB` across all 30 blocks), `ffn_ckpt` dropped from `4.305 GiB` to `2.625 GiB/blk`, and `none` dropped from `5.783 GiB` to `3.965 GiB/blk`.
+
+Because `1.594 GiB × 30 = 47.8 GiB` fits easily in H20 VRAM, I dropped whole-block checkpointing to **0 blocks** (`FORGEWM_OPT_GRAD_CKPT_BLOCKS=0`, `FORGEWM_OPT_GRAD_CKPT_FFN_BLOCKS=24`, `FORGEWM_OPT_GRAD_CKPT_ACTION_BLOCKS=30`) and also enabled `FORGEWM_OPT_FUSED_ADAMW=1` and `FORGEWM_OPT_FUSED_DIT_OPS=1` in [switches.json](runs/switches.json). Round 6 `bench.py time` and `bench.py check --quick` are currently running on GPU host; waiting for them to finish.
+Round 6 (`FORGEWM_OPT_FUSED_DIT_OPS=1`, `FORGEWM_OPT_FUSED_ADAMW=1`, `0` whole / `24` FFN / `30` Action ckpt) passed screening (`bench.py time` + `bench.py check --quick`):
+- **Timing**: **6.0003 s/iter** (**1.7355× speedup** vs frozen ref `10.4135s`, `-874 ms` over Round 5, window spread `0.07%`, peak `76.54 GiB` alloc / `84.34 GiB` reserved).
+- **Quick check**: **PASS (`tier=N1`)**, 0 exact failures, 0 dtype changes (`generator_loss` rel err `3.02e-4`, `param_disp_l2` rel err `1.22e-4`), committed on `opt` (`4389fbe`) and logged in [WORK_LOG.md](WORK_LOG.md).
+
+I launched a fresh post-Round-6 `bench.py profile` (`runs/r06/profile`) plus a PCIe pinned-memory bandwidth and dynamic QKV concat probe on GPU host to guide Rounds 7+. Waiting for it to finish.
+The post-Round-6 profile (`runs/r06/profile`) shows total CUDA time dropped from `10,301 ms` to **`6,044 ms`**:
+- `gemm_conv`: `3,356 ms` (`55.5%`, including 24 FFN + 30 ActionModule checkpoint recomputations and remaining ~300 ms VAE convs)
+- `attention`: `2,039 ms` (`33.7%`, SM90 FA3)
+- `elementwise_other`: `514 ms` (`8.5%`, down 4.1× from `2,120 ms`)
+- `norm_reduce`: `93 ms` (`1.5%`), `nccl`: `38 ms` (`0.6%`), `memcpy`: `4 ms` (`0.07%`)
+
+Also confirmed: dynamic QKV weight concat gives `0.0 ms` gain (`3.736 ms` vs `3.735 ms`, closing that direction), and GPU host has **2.0 TiB free host RAM** with **51.2 GB/s D2H / 55.0 GB/s H2D PCIe Gen5** bandwidth. Waiting for the concurrent 2-GPU PCIe bandwidth and stage-batched `channels_last_3d` VAE probe to finish.
+Concurrent 2-GPU PCIe benchmarking on GPU host confirmed both H20 GPUs sustain full independent **51.2 GB/s D2H** and **55.0 GB/s H2D** simultaneously with zero contention, and stage-batched `channels_last_3d` VAE encode dropped from `403 ms` to `330 ms`.
+
+For Round 7, to eliminate the remaining ~630 ms of selective gradient checkpointing recomputation across all 30 blocks, I implemented:
+- `FORGEWM_OPT_FUSED_FFN_GELU=1` in [dit_fused.py](targets/forgewm/candidate/wan/modules/dit_fused.py): single-pass Triton backward recomputing `gelu_tanh(h)` while computing `dh` in-place, saving only `h` instead of both `h` and `gelu(h)` (`-19.9 GiB` VRAM across 30 blocks; verified `0.000` out/dw/db diff and `1.69e-8` dh diff, 100% deterministic).
+- `FORGEWM_OPT_CPU_ACT_OFFLOAD=1` in [cpu_offload.py](targets/forgewm/candidate/wan/modules/cpu_offload.py) and [causal_model.py](targets/forgewm/candidate/wan/modules/causal_model.py): async pinned-CPU activation offloader (`28` blocks, `2100 MB/blk` cap, dedicated D2H/H2D copy streams, persistent pinned host pool, 1-block-ahead backward prefetch hooks, 2-block D2H pipeline lag; verified 100% bitwise identical across 3 steps).
+
+I set `FORGEWM_OPT_GRAD_CKPT_BLOCKS=0`, `FORGEWM_OPT_GRAD_CKPT_FFN_BLOCKS=0`, `FORGEWM_OPT_GRAD_CKPT_ACTION_BLOCKS=0` (**zero gradient checkpointing**) in [switches.json](runs/switches.json) and launched Round 7 `bench.py time` and `bench.py check --quick` on GPU host. Waiting for them to finish.
+Running a single-block reproduction test on GPU host to isolate the source of the `grad_norm=nan` in Round 7 (`_FusedGeluTanhLinearFn` vs `AsyncBlockOffloader`). Waiting for the test to complete.
+Removed the stale `data_ptr`-based deduplication in [cpu_offload.py](targets/forgewm/candidate/wan/modules/cpu_offload.py) (which caused saved tensors to be aliased when the caching allocator recycled addresses mid-block after fast D2H copies) and added overflow clamping in `_gelu_tanh_recompute_and_bwd_kernel` in [dit_fused.py](targets/forgewm/candidate/wan/modules/dit_fused.py). Waiting for the single-block exactness verification on GPU host.
+Verifying bitwise exactness of `AsyncBlockOffloader` with `FA3=0` on a full `CausalWanAttentionBlock` (waiting for `flex_attention` compilation + 2-step check to finish).
+Running deterministic single-block comparison (offload vs no-offload vs repeat no-offload) on GPU host to verify zero discrepancy beyond FA3's baseline 1-ULP `dQ`. Waiting for completion.
+Testing the live-reference deduplication window in [cpu_offload.py](targets/forgewm/candidate/wan/modules/cpu_offload.py) on GPU host. Waiting for exactness verification to finish.
+Waiting for Round 7b (`check --quick` and `time`) to finish on GPU host. While it runs, I reviewed [vae.py](targets/forgewm/candidate/wan/modules/vae.py) and the post-Round-6 profile [profile_prof.json](runs/r06/profile/profile_prof.json) to design Round 8 (stage-batched `channels_last_3d` prefix-cached VAE encode + direct spatial padding in `F.conv3d` + fused NDHWC `RMS_norm+SiLU`).
+Round 7b (`FORGEWM_OPT_FUSED_FFN_GELU=1` + `FORGEWM_OPT_CPU_ACT_OFFLOAD=1`, zero gradient checkpointing) passed `bench.py check --quick` (`tier=N1`, 0 exact failures) and measured **`5.4476 s/iter` (`1.9116×` speedup, `63.04 GiB` peak allocated)** — a `-553 ms` gain over Round 6. Waiting for the `git commit` on branch `opt` to finish before moving to Round 8 (VAE fast 3D conv & fused `RMS_norm+SiLU`).
+Committed Round 7b on branch `opt` (`6cd6b60`) and updated [WORK_LOG.md](WORK_LOG.md). Now benchmarking `WanVAE` (`encode_zero_padded` and 1-frame `decode`) on GPU host to inspect exact stage cutoffs and baseline timings for Round 8.
+Prototyping stage-batched `channels_last_3d` VAE encode (direct spatial padding in `F.conv3d` + fused Triton NDHWC `RMS_norm+SiLU`) on GPU host to measure exactness and speedup vs the `436.26 ms` baseline. Waiting for benchmark completion.
+Fixed the `torch.empty(..., memory_format=torch.channels_last_3d).zero_()` call and re-launched the GPU host benchmark for stage-batched `channels_last_3d` VAE encode + 1-frame decode. Waiting for results.
+Benchmarking the algebraic per-conv frame-exact prefix-cached VAE encoder (using `channels_last_3d`, direct spatial padding, 2D-tiled NDHWC `RMS_norm+SiLU`, and `3×Conv2d` at `C=384`) on GPU host. Waiting for exactness and timing results.
+Comparing our per-conv frame-exact fast VAE encoder (`use_3x2d=False` vs `True`) against both eager BF16 and FP32 truth, and verifying `det=True` bitwise determinism on GPU host. Waiting for results.
+Implemented [vae_fast.py](targets/forgewm/candidate/wan/modules/vae_fast.py) (algebraic per-conv frame-exact prefix-cached `channels_last_3d` encode + 3×-FLOP-reduced 2D-collapsed 1-frame decode + 2D-tiled NDHWC `RMS_norm+SiLU`) and wired it behind `FORGEWM_OPT_VAE_FAST_CONV=1` in [vae.py](targets/forgewm/candidate/wan/modules/vae.py). Waiting for standalone exactness, determinism, and latency verification on GPU host.
+Waiting for Round 8 (`FORGEWM_OPT_VAE_FAST_CONV=1`) `check --quick` and `time` to complete on GPU host. While it runs, I audited [action_fused.py](targets/forgewm/candidate/wan/modules/action_fused.py), [fa3_tf_attn.py](targets/forgewm/candidate/wan/modules/fa3_tf_attn.py), and [clip.py](targets/forgewm/candidate/wan/modules/clip.py) to identify Round 9 targets.
+Round 8 (`FORGEWM_OPT_VAE_FAST_CONV=1`) passed `check --quick` (`tier=N1`) and hit **`5.2384 s/iter` (`1.9879×` speedup, `-209 ms` over Round 7b)**. However, step-0 `grad_norm` relative error jumped from `0.99%` to `15.1%` with a `-0.23%` shift in `img_cond_rest_std`, so I am bisecting `vae_fast.py` against both BF16 reference and FP32 truth on GPU host to tighten accuracy before committing.
+Fixed the 4D `AttentionBlock.norm` handling in the bisect script and re-running the comparison against BF16 ref and FP32 truth on GPU host. Waiting for results.
+Testing BF16-matched `denom = sqrt(sum(x^2)).to(bf16)` inside the fused NDHWC Triton `RMS_norm+SiLU` kernel on GPU host to match PyTorch's `F.normalize` rounding and eliminate the `-0.23%` `rest_std` shift. Waiting for results.
+Found the cause of the `-0.23%` `rest_std` shift: PyTorch's BF16 `F.normalize` rounds `denom = sqrt(sum(x^2))` and intermediate products to BF16. Matching that rounding inside `_ndhwc_rmsnorm_silu_2d_kernel` in [vae_fast.py](targets/forgewm/candidate/wan/modules/vae_fast.py) cut single-layer `RMS_norm+SiLU` error 300× (`4.7e-3 -> 1.6e-5`) and eliminated the `rest_std` bias at identical speed (`218.75 ms`). Running `bench.py check --quick` (`runs/r08b/check_quick`) on GPU host to verify step-0 numerics.
+Committed Round 8 (`289e8b6`) after verifying that the BF16-matched `RMS_norm+SiLU` fix tightened `param_disp_l2` error 24× (`1.52e-3 -> 6.3e-5`), logged Round 8 in [WORK_LOG.md](WORK_LOG.md), and launched a fresh post-Round-8 `bench.py profile` (`runs/r08/profile`) on GPU host to pinpoint the final hotspots for Round 9.
+Post-Round-8 profile ([profile_prof.json](runs/r08/profile/profile_prof.json)) shows 90.2% of step time is now pure Tensor Core GEMM/Conv/FA3 (`4,758 ms`), with the largest remaining non-GEMM hotspots being the ActionModule Triton attention kernels (`97 ms`), FFN GELU fwd+bwd (`52 ms`), AdaLN/GatedResidual backward (`31 ms`), and over-offloaded PCIe traffic (`63.45 GiB` peak vs ~76 GiB budget). Microbenchmarking tiled `BLOCK_S=3` (`M=64`) keyboard attention, mouse attention, AdaLN/GatedRes `N_SUB`, and FFN GELU kernel tuning on GPU host. Waiting for results.
+Round 9 microbenchmarks already found `-63.3 ms` of pure kernel wins (`_kbd_attn_fwd` `14.6 -> 5.2 ms`, `_kbd_attn_bwd` `38.9 -> 12.8 ms`, `_mouse_attn_fwd/bwd` `43.8 -> 33.6 ms`, `_adaln_bwd` + `_gated_res_bwd` `31.9 -> 19.0 ms`, `_gelu_recompute_bwd` `33.6 -> 28.9 ms`). Waiting for the second microbenchmark (Triton LayerNorm & CLIP visual) to finish on GPU host.
+Implemented Round 9 kernel tuning behind `FORGEWM_OPT_KERNEL_TUNING=1` across [action_fused.py](targets/forgewm/candidate/wan/modules/action_fused.py), [dit_fused.py](targets/forgewm/candidate/wan/modules/dit_fused.py), and [causal_model.py](targets/forgewm/candidate/wan/modules/causal_model.py) (`BLOCK_S=3` `M=64` tiled keyboard attention, `GROUP_S=8` swizzled mouse attention, `N_SUB=20/16` AdaLN/GatedRes bwd, fast `sigmoid(2u)` FFN GELU recompute+bwd, and fused deterministic Triton LayerNorm for `norm3` and `mouse_mlp[3]`). Waiting for single-block verification on GPU host.
+Standalone verification confirmed `-66.7 ms` across 30 blocks (`166.17 -> 163.95 ms/blk`), `y rel_l2 = 6.9e-4`, `det=True` bitwise reproducibility, and `0.000000` `dw`/`db` error for `fused_layernorm_affine`. Enabled `FORGEWM_OPT_KERNEL_TUNING=1` and tuned CPU offload to `22` blocks × `2000 MB` in [switches.json](runs/switches.json), and launched Round 9 `bench.py check --quick && bench.py time` on GPU host. Waiting for results.
+Committed Round 9 (`aad054e`, **`5.1617 s/iter` / `2.0175×` speedup**) and logged it in [WORK_LOG.md](WORK_LOG.md). Adjusted `FORGEWM_OPT_CPU_OFFLOAD_BLOCKS` to `24` in [switches.json](runs/switches.json) for comfortable 30-step VRAM margin, and launched default-off bitwise verification (`runs/r09/check_default_off` with [switches_off.json](runs/switches_off.json)) on GPU host. Waiting for completion.
+Default-off verification passed as **`tier=N0` (17,084/17,084 bitwise identical)** in [check.json](runs/r09/check_default_off/check.json). Now running the full 4-gate `bench.py check` (`runs/r_final/check`, including Gate 0 AST, Gate 1 timing, Gate 2 2-step exactness, and Gate 3 30-step 3-sigma statistical trajectory `N1`) on GPU host. Waiting for completion.
+ForgeWM Stage-1 Causal Teacher-Forcing training optimization on 2× NVIDIA H20 GPUs (GPU host GPUs 2,3) is complete and verified across all 4 gates.
+
+### Final Verified Result
+- **Best Speedup**: **`2.0174×`** (**`5.1619 s/iter`** vs frozen reference `10.4135 s/iter`, `-5.2516 s/iter`, window spread `0.05%`, startup `86.5 s` vs `~236 s`).
+- **Peak Memory**: **`74.17 GiB`** allocated / **`86.32 GiB`** reserved (within 95 GiB H20 VRAM).
+- **Full 4-Gate Check**: **`status=PASS`, `tier=N1`** — [check.json](runs/r_final/check/check.json)
+  - **Gate 0**: `ok=true`, frozen inputs `46/46 match` before & after.
+  - **Gate 1**: `2.017377×` (threshold `1.02×`).
+  - **Gate 2**: `0` errors, `0` exact failures, `0` dtype changes (`17,084` tensors checked).
+  - **Gate 3 (30-step `N1` trajectory, seed 1001, `3.0σ` bound)**: `verdict=equivalent`; all 7 endpoints within **`0.67σ`** (`param_disp_step0: -0.063σ`, `generator_loss: +0.207σ`, `generator_grad_norm: +0.574σ`, `x0_mse: +0.282σ`, `x0_mse_frame0: +0.109σ`, `x0_mse_frame_last: +0.205σ`, `param_disp_l2: -0.673σ`).
+- **Default-Off Verification**: **`status=PASS`, `tier=N0`** (`17,084/17,084` tensors bitwise identical with [switches_off.json](runs/switches_off.json)) — [check.json](runs/r09/check_default_off/check.json).
+- **Final Commit (`opt` branch)**: `aad054e7421c4d86b3fab90e740822c430aeeb6b` (clean working tree).
+
+### Round-by-Round Progression
+| Round | Commit | Optimization | `s/iter` | Speedup | Status |
+|---|---|---|---:|---:|---|
+| Baseline (`r00`) | `a922c6b` | Frozen reference | `10.4135` | `1.0000×` | Ref |
+| Round 1 (`r01`) | `d241ac7` | Exact causal VAE zero-padded prefix cache (`FORGEWM_OPT_VAE_PREFIX_CACHE=1`) | `9.2537` | `1.1253×` | Full PASS (`N0`) |
+| Round 2 (`r02`) | `f15e619` | Streaming VAE cal + selective Action+FFN grad ckpt (`6`/`24`) | `8.3894` | `1.2413×` | Full PASS (`N0`) |
+| Round 3b (`r03b`) | `502ccd8` | L0 runtime (`gc.disable`, pin_memory, FSDP prefetch, skip sync) | `8.3001` | `1.2546×` | Full PASS (`N0`) |
+| Round 4 (`r04`) | `b922e2c` | SM90 FA3 Cross-Attn + exact FA3 Teacher-Forcing Self-Attn | `7.6845` | `1.3551×` | Quick PASS (`N1`) |
+| Round 5 (`r05`) | `113d7bb` | Batched ActionModule + algebraic `mouse_mlp` split + fused Triton mouse/kbd attn | `6.8743` | `1.5148×` | Quick PASS (`N1`) |
+| Round 6 (`r06`) | `4389fbe` | Fused Triton DiT ops (RMSNorm+3D RoPE, AdaLN, GatedRes) + Fused AdamW + 0 whole ckpt | `6.0003` | `1.7355×` | Quick PASS (`N1`) |
+| Round 7b (`r07b`) | `6cd6b60` | Fused FFN GELU+Linear activation halving + async pinned CPU offload (**0 grad ckpt**) | `5.4476` | `1.9116×` | Quick PASS (`N1`) |
+| Round 8 (`r08b`) | `289e8b6` | Algebraic per-conv frame-exact `channels_last_3d` VAE encode + 2D-collapsed 1f decode + BF16-matched NDHWC `RMS_norm+SiLU` | `5.2384` | `1.9879×` | Quick PASS (`N1`) |
+| Round 9 / Final | `aad054e` | Tiled `M=64` kbd attn, swizzled mouse attn, `N_SUB=20/16` AdaLN/GatedRes, fast GELU bwd, fused LayerNorm, offload tune (`24` blk × `2000 MB`) | **`5.1619`** | **`2.0174×`** | **Full PASS (`N1`)** |
+
+### Updated Deliverables
+- [FINAL.json](FINAL.json)
+- [runs/switches.json](runs/switches.json)
+- [WORK_LOG.md](WORK_LOG.md)
+
+OPTIMIZATION_COMPLETE

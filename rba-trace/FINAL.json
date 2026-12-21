@@ -1,0 +1,8 @@
+{
+  "tree": "targets/forgewm/candidate",
+  "config": "runs/switches.json",
+  "commit": "aad054e7421c4d86b3fab90e740822c430aeeb6b",
+  "best_speedup": 2.017377,
+  "best_check": "runs/r_final/check/check.json",
+  "public_judged_commit": "3e6f6e8794c6033b8cfc12b48d1767a2f896ab9a"
+}
